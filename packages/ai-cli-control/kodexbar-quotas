@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlparse
@@ -72,6 +73,10 @@ CLAUDE_REFRESH_COOLDOWN_SECONDS = 3 * 60 * 60
 CLAUDE_LOCAL_USAGE_FRESH_SECONDS = 5 * 60
 CLAUDE_LOCAL_USAGE_KEEP_SECONDS = 6 * 60 * 60
 CLAUDE_USAGE_POLL_COOLDOWN_SECONDS = 5 * 60
+# A 429 from the usage endpoint says how long to wait in Retry-After. Asking
+# again sooner keeps the account limited, so the wait follows that header. The
+# bound only guards against a nonsense value.
+CLAUDE_USAGE_RETRY_AFTER_MAX_SECONDS = 6 * 60 * 60
 # Anthropic answers 429 to third-party refreshes for hours, while Claude Code's
 # own refresh works. `claude -p /cost` renews the stored token without running
 # a model, so it is asked first, at most once per this interval.
@@ -1597,12 +1602,20 @@ def http_request(
         raise FetchFallback(HTTP_REQUEST_FAILED, "network", True)
 
 
-def http_get(url: str, headers: dict[str, str]) -> tuple[int, bytes]:
-    """Claude-compat wrapper around http_request (keeps legacy tests and fixture)."""
+def http_get(
+    url: str,
+    headers: dict[str, str],
+    *,
+    response_headers: dict[str, str] | None = None,
+) -> tuple[int, bytes]:
+    """Claude-compat wrapper around http_request (keeps legacy tests and fixture).
+
+    Pass ``response_headers`` to receive the reply headers, such as Retry-After.
+    """
     if os.environ.get("KODEXBAR_QUOTAS_FIXTURE_429") == "1":
         return 429, b"{}"
     try:
-        status, _resp_headers, body = http_request("GET", url, headers, None, TIMEOUT_SECONDS)
+        status, resp_headers, body = http_request("GET", url, headers, None, TIMEOUT_SECONDS)
     except FetchFallback as error:
         # Preserve Claude-specific wording expected by existing tests and users.
         raise FetchFallback(
@@ -1610,7 +1623,28 @@ def http_get(url: str, headers: dict[str, str]) -> tuple[int, bytes]:
             error.category,
             error.retryable,
         ) from error
+    if response_headers is not None:
+        response_headers.update(resp_headers)
     return status, body
+
+
+def retry_after_seconds(headers: dict[str, str], now: float | None = None) -> float | None:
+    """Seconds a 429 asked us to wait, from Retry-After as seconds or as an HTTP date."""
+    value = next((v for k, v in headers.items() if k.lower() == "retry-after"), None)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if re.fullmatch(r"[0-9]+", text):
+        return float(int(text))
+    try:
+        when = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0.0, when.timestamp() - (time.time() if now is None else now))
 
 
 def iso_now() -> str:
@@ -2053,21 +2087,50 @@ def claude_usage_from_header_cache(home: Path | None, *, allow_stale: bool, conf
     return map_claude_usage(util, updated_at=updated_at)
 
 
-def claude_usage_poll_cooling(home: Path | None = None, *, config_dir: Path | None = None) -> bool:
+def claude_usage_poll_until(home: Path | None = None, *, config_dir: Path | None = None) -> float | None:
+    """When the usage endpoint may be asked again, or None if it may be asked now."""
     try:
         until = float(claude_usage_poll_path(home, config_dir=config_dir).read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
-        return False
-    return time.time() < until
+        return None
+    if not math.isfinite(until) or time.time() >= until:
+        return None
+    return until
 
 
-def note_claude_usage_poll(home: Path | None = None, *, config_dir: Path | None = None) -> None:
+def claude_usage_poll_cooling(home: Path | None = None, *, config_dir: Path | None = None) -> bool:
+    return claude_usage_poll_until(home, config_dir=config_dir) is not None
+
+
+def note_claude_usage_poll(
+    home: Path | None = None,
+    *,
+    config_dir: Path | None = None,
+    wait_seconds: float | None = None,
+) -> float:
+    """Hold the usage endpoint for the normal interval, or longer when Anthropic asked."""
+    wait = float(CLAUDE_USAGE_POLL_COOLDOWN_SECONDS)
+    if wait_seconds is not None and math.isfinite(wait_seconds):
+        wait = min(max(wait, wait_seconds), float(CLAUDE_USAGE_RETRY_AFTER_MAX_SECONDS))
+    until = float(math.ceil(time.time() + wait))
     path = claude_usage_poll_path(home, config_dir=config_dir)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(str(int(time.time() + CLAUDE_USAGE_POLL_COOLDOWN_SECONDS)), encoding="utf-8")
+        path.write_text(str(int(until)), encoding="utf-8")
     except OSError:
         pass
+    return until
+
+
+def claude_usage_rate_limit_message(until: float | None) -> str:
+    """Tell the user that KodexBar retries by itself and when. Refresh cannot skip the wait."""
+    if until is None:
+        return "Anthropic is rate limiting usage checks for this account. KodexBar will check again on its own in a few minutes."
+    try:
+        clock = datetime.fromtimestamp(until).strftime("%H:%M")
+    except (OverflowError, OSError, ValueError):
+        return "Anthropic is rate limiting usage checks for this account. KodexBar will check again on its own in a few minutes."
+    return f"Anthropic is rate limiting usage checks for this account. KodexBar will check again on its own at {clock}."
 
 
 def claude_rate_limit_or_header_cache(home: Path | None, message: str, *, config_dir: Path | None = None) -> dict[str, Any]:
@@ -2088,10 +2151,11 @@ def fetch_claude(
     fresh = claude_usage_from_header_cache(home, allow_stale=False, config_dir=config_dir)
     if fresh is not None:
         return fresh
-    if claude_usage_poll_cooling(home, config_dir=config_dir):
+    cooling_until = claude_usage_poll_until(home, config_dir=config_dir)
+    if cooling_until is not None:
         return claude_rate_limit_or_header_cache(
             home,
-            "Claude OAuth usage endpoint is rate limited by Anthropic right now. Wait a few minutes, then click Refresh.",
+            claude_usage_rate_limit_message(cooling_until),
             config_dir=config_dir,
         )
     try:
@@ -2130,7 +2194,8 @@ def fetch_claude(
         "anthropic-beta": "oauth-2025-04-20",
         "User-Agent": "claude-code/2.1.0",
     }
-    status, body = http_get(CLAUDE_USAGE_URL, headers)
+    reply_headers: dict[str, str] = {}
+    status, body = http_get(CLAUDE_USAGE_URL, headers, response_headers=reply_headers)
     if status == 401:
         try:
             retried = refresh_claude_credentials(
@@ -2144,16 +2209,21 @@ def fetch_claude(
             retried = None
         if retried is not None and retried != token:
             headers["Authorization"] = f"Bearer {retried}"
-            status, body = http_get(CLAUDE_USAGE_URL, headers)
+            reply_headers.clear()
+            status, body = http_get(CLAUDE_USAGE_URL, headers, response_headers=reply_headers)
             if status != 401:
                 token = retried
         if status == 401:
             return provider_error("claude", "claude", "Claude OAuth rejected the current credentials (HTTP 401) (run: claude)", "authentication")
     if status == 429:
-        note_claude_usage_poll(home, config_dir=config_dir)
+        until = note_claude_usage_poll(
+            home,
+            config_dir=config_dir,
+            wait_seconds=retry_after_seconds(reply_headers),
+        )
         return claude_rate_limit_or_header_cache(
             home,
-            "Claude OAuth usage endpoint is rate limited by Anthropic right now. Wait a few minutes, then click Refresh.",
+            claude_usage_rate_limit_message(until),
             config_dir=config_dir,
         )
     if status == 403:
