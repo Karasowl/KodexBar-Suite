@@ -123,7 +123,7 @@ jobs:
           - image: ubuntu:24.04
             setup: apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 git ca-certificates coreutils passwd util-linux bash
           - image: fedora:latest
-            setup: dnf install -y python3 git bash
+            setup: dnf install -y python3 git bash util-linux shadow-utils
           - image: archlinux:base
             setup: pacman -Syu --noconfirm --needed python git bash
     container:
