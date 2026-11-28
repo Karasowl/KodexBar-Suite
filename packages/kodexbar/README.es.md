@@ -44,6 +44,7 @@ Este paquete también se mantiene dentro del [monorepo KodexBar Suite](../../REA
 - Colorea los puntos de estado compactos según el peor uso seleccionado, con advertencia al 50 por ciento, error al 80 por ciento y estado neutro cuando no hay uso disponible.
 - Corrige el orden invertido de ventanas de Gemini cuando la CLI reporta una ventana primaria más larga que la secundaria.
 - Conserva detalles específicos, reinicios, créditos, estado y resúmenes de costos del popup upstream.
+- Marca la lectura que el motor copió de otra aplicación. Cuando el uso de una cuenta de Claude viene de Claude Desktop, un aviso encima de las cuotas nombra Claude Desktop, da la hora en que guardó las cifras y repite por qué falló la lectura directa. También avisa cuando la muestra solo trae la cifra semanal, y que Claude Desktop no guarda horas de reinicio.
 
 ## The X Subscription
 

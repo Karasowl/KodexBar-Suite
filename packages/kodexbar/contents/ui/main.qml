@@ -1643,7 +1643,43 @@ PlasmoidItem {
                 && src.toLowerCase() === "local") {
             return i18n("local · estimated")
         }
+        if (src.toLowerCase() === "claude-desktop") {
+            return "Claude Desktop"
+        }
         return src
+    }
+
+    // A reading the engine took from another local app instead of the provider
+    // says so above the quotas: where it came from, when that app saved it and
+    // why the direct reading failed.
+    function usageFallbackNotice(entry) {
+        var fallback = entry && !entry.errorMessage ? entry.fallback : null
+        if (!fallback || !fallback.source) {
+            return null
+        }
+        var source = formatUsageSource(entry.provider, fallback.source)
+        var savedAt = entry.updatedAt ? formatUpdatedTime(entry.updatedAt) : ""
+        var reason = String(fallback.reasonMessage || "").trim()
+        if (reason.length > 0 && !/[.!?]$/.test(reason)) {
+            reason += "."
+        }
+        var detail = [reason.length > 0
+            ? i18n("Direct reading unavailable. %1", reason)
+            : i18n("Direct reading unavailable.")]
+        if (fallback.source === "claude-desktop") {
+            // Claude Desktop saves the weekly figure, sometimes the Session
+            // figure, and never a reset time.
+            var session = entry.windowMetadata ? entry.windowMetadata.primary : null
+            detail.push(session && typeof session.usedPercent === "number"
+                ? i18n("Claude Desktop doesn't save reset times.")
+                : i18n("Claude Desktop only saved the weekly figure, without reset times."))
+        }
+        return {
+            title: savedAt.length > 0
+                ? i18n("Usage from %1, saved at %2", source, savedAt)
+                : i18n("Usage from %1", source),
+            detail: detail.join(" ")
+        }
     }
 
     function providerName(raw) {
@@ -2130,6 +2166,7 @@ PlasmoidItem {
             dashboardSummary: dashboardSummary(dashboard),
             rows: rows,
             updatedAt: usage.updatedAt || entry.updatedAt || "",
+            fallback: ProviderLogic.usageFallback(entry),
             status: entry.status,
             statusIndicator: status ? (status.indicator || "unknown") : "",
             statusDescription: status ? (status.description || "") : "",
@@ -2595,6 +2632,7 @@ PlasmoidItem {
         readonly property var costRows: root.activeEntry.costSummary
             ? root.signalCostSummaryRows(root.activeEntry.costSummary) : []
         readonly property var detailRows: root.signalProviderDetailRows(root.activeEntry)
+        readonly property var fallbackNotice: root.usageFallbackNotice(root.activeEntry)
         readonly property color stateColor: root.activeStatusColor(root.activeEntry)
 
         QQC2.ScrollView {
@@ -2695,6 +2733,51 @@ PlasmoidItem {
                     Layout.rightMargin: 18
                     Layout.preferredHeight: 1
                     color: root.lineColor
+                }
+
+                RowLayout {
+                    id: signalFallbackNotice
+                    // Data copied from another app, such as Claude Desktop, names
+                    // its origin, its age and why the direct reading failed.
+                    visible: root.popupState.hasEntry && signalProviderView.fallbackNotice !== null
+                    Layout.fillWidth: true
+                    Layout.leftMargin: 18
+                    Layout.rightMargin: 18
+                    Layout.topMargin: 12
+                    spacing: 9
+
+                    Kirigami.Icon {
+                        source: root.signalIconSource("info-circle")
+                        color: root.th("#9787ff")
+                        Layout.preferredWidth: 18
+                        Layout.preferredHeight: 18
+                        Layout.alignment: Qt.AlignTop
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 2
+
+                        PlasmaComponents.Label {
+                            text: signalProviderView.fallbackNotice ? signalProviderView.fallbackNotice.title : ""
+                            color: root.textColor
+                            font.family: root.designFont
+                            font.pixelSize: 13
+                            font.weight: Font.Bold
+                            wrapMode: Text.WordWrap
+                            Layout.fillWidth: true
+                        }
+
+                        PlasmaComponents.Label {
+                            text: signalProviderView.fallbackNotice ? signalProviderView.fallbackNotice.detail : ""
+                            color: root.mutedColor
+                            font.weight: Font.DemiBold
+                            font.family: root.designFont
+                            font.pixelSize: 12
+                            wrapMode: Text.WordWrap
+                            Layout.fillWidth: true
+                        }
+                    }
                 }
 
                 ColumnLayout {

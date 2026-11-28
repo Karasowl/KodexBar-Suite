@@ -44,6 +44,7 @@ This package is also maintained inside the [KodexBar Suite monorepo](../../READM
 - Colors compact status dots from the worst selected usage, with warning at 50 percent, error at 80 percent, and neutral when usage is unavailable.
 - Corrects reversed Gemini window order when the CLI reports a longer primary window than secondary.
 - Preserves provider-specific popup details, reset times, credits, status, and cost summaries.
+- Marks a reading that the engine copied from another app. When a Claude account's usage comes from Claude Desktop, a notice above the quotas names Claude Desktop, gives the time it saved the figures and repeats why the direct reading failed. It also says when the sample only has the weekly figure, and that Claude Desktop saves no reset times.
 
 ## The X Subscription
 

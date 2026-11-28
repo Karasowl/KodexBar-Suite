@@ -2165,3 +2165,207 @@ assert.match(mainQml, /Flow \{\s*id: signalSegmentLegend[\s\S]*Layout\.fillWidth
     "the active Signal Console legend wraps on its own line without colliding with the reset timestamp")
 assert.match(mainQml, /text: signalQuotaRow\.rowData\.windowBadge \|\| ""/,
     "the active popup shows the actual quota period badge")
+
+// Claude Desktop fallback. The engine marks a reading it copied from Claude
+// Desktop's saved history with "fallback": {source, reason}. The popup names
+// where the numbers came from, when that app saved them and why the direct
+// reading failed.
+const desktopRateLimitMessage =
+    "Anthropic is rate limiting usage checks for this account. KodexBar will check again on its own at 23:55."
+const desktopForbiddenMessage =
+    "Anthropic does not allow OAuth sign-in for this Claude organization right now " +
+    "(HTTP 403, oauth_not_allowed_for_organization)"
+assert.deepEqual(
+    plain(context.usageFallback({
+        provider: "claude",
+        fallback: {
+            source: "claude-desktop",
+            reason: { code: 1, message: desktopRateLimitMessage, kind: "provider", category: "rate_limit", retryable: false }
+        }
+    })),
+    { source: "claude-desktop", reasonMessage: desktopRateLimitMessage, reasonCategory: "rate_limit" },
+    "the widget keeps the fallback origin and the error that stopped the direct reading"
+)
+assert.deepEqual(
+    plain(context.usageFallback({ fallback: { source: " Claude-Desktop ", reason: { message: 403, category: null } } })),
+    { source: "claude-desktop", reasonMessage: "", reasonCategory: "" },
+    "a malformed reason never reaches the notice"
+)
+for (const directReading of [null, {}, { fallback: null }, { fallback: "claude-desktop" },
+                             { fallback: { source: "" } }, { fallback: { source: "  " } },
+                             { fallback: { reason: { message: desktopRateLimitMessage } } }]) {
+    assert.equal(context.usageFallback(directReading), null,
+        `an entry without a fallback source is a direct reading: ${JSON.stringify(directReading)}`)
+}
+
+const fallbackNoticeContext = {
+    ProviderLogic: context,
+    i18n: (text, ...values) => values.reduce(
+        (result, value, index) => result.replace(`%${index + 1}`, () => String(value)), text),
+    // Like the real helper, an empty value falls back to the last refresh time.
+    formatUpdatedTime: value => `time(${value || "last refresh"})`
+}
+vm.createContext(fallbackNoticeContext)
+vm.runInContext(
+    `${qmlFunctionSource("formatUsageSource")}\n${qmlFunctionSource("usageFallbackNotice")}\n` +
+        "this.formatUsageSource = formatUsageSource\nthis.usageFallbackNotice = usageFallbackNotice",
+    fallbackNoticeContext,
+    { filename: mainQmlPath }
+)
+const fallbackNotice = entry => plain(fallbackNoticeContext.usageFallbackNotice(entry))
+assert.equal(fallbackNoticeContext.formatUsageSource("claude", "claude-desktop"), "Claude Desktop",
+    "the header names Claude Desktop instead of the engine source ID")
+assert.equal(fallbackNoticeContext.formatUsageSource("claude", "oauth"), "oauth",
+    "direct sources keep their engine name")
+const weeklyOnlyDesktopEntry = {
+    provider: "claude",
+    profileId: "work",
+    source: "claude-desktop",
+    updatedAt: "2026-11-28T23:41:00Z",
+    windowMetadata: { primary: null, weekly: { usedPercent: 23, windowMinutes: 10080 }, tertiary: null },
+    fallback: { source: "claude-desktop", reasonMessage: desktopRateLimitMessage, reasonCategory: "rate_limit" }
+}
+assert.deepEqual(
+    fallbackNotice(weeklyOnlyDesktopEntry),
+    {
+        title: "Usage from Claude Desktop, saved at time(2026-11-28T23:41:00Z)",
+        detail: "Direct reading unavailable. " + desktopRateLimitMessage +
+            " Claude Desktop only saved the weekly figure, without reset times."
+    },
+    "a weekly-only sample names its origin, its save time, the original error and what it lacks"
+)
+assert.deepEqual(
+    fallbackNotice({
+        ...weeklyOnlyDesktopEntry,
+        windowMetadata: { ...weeklyOnlyDesktopEntry.windowMetadata, primary: { usedPercent: 41, windowMinutes: 300 } },
+        fallback: { source: "claude-desktop", reasonMessage: desktopForbiddenMessage, reasonCategory: "entitlement" }
+    }),
+    {
+        title: "Usage from Claude Desktop, saved at time(2026-11-28T23:41:00Z)",
+        detail: "Direct reading unavailable. " + desktopForbiddenMessage +
+            ". Claude Desktop doesn't save reset times."
+    },
+    "a sample with the Session figure only warns about reset times, and a reason gets its closing period"
+)
+assert.deepEqual(
+    fallbackNotice({ ...weeklyOnlyDesktopEntry, updatedAt: "", fallback: { source: "claude-desktop", reasonMessage: "" } }),
+    {
+        title: "Usage from Claude Desktop",
+        detail: "Direct reading unavailable. Claude Desktop only saved the weekly figure, without reset times."
+    },
+    "a missing save time or reason never borrows the refresh time or invents a cause"
+)
+assert.equal(fallbackNoticeContext.usageFallbackNotice({ ...weeklyOnlyDesktopEntry, fallback: null }), null,
+    "a direct reading shows no fallback notice")
+assert.equal(fallbackNoticeContext.usageFallbackNotice({ ...weeklyOnlyDesktopEntry, errorMessage: "quota unavailable" }), null,
+    "an error entry keeps the error card instead of the notice")
+assert.equal(fallbackNoticeContext.usageFallbackNotice(null), null, "no active entry has no notice")
+
+const cachedDesktopEntries = plain(context.mergeEntriesWithCache(
+    [{ provider: "claude", profileId: "work", errorMessage: desktopRateLimitMessage, errorCategory: "rate_limit" }],
+    context.cacheLastGoodEntries([], [weeklyOnlyDesktopEntry])
+))
+assert.equal(cachedDesktopEntries.length, 1)
+assert.equal(cachedDesktopEntries[0].isCached, true, "a later rate limit keeps the Claude Desktop reading on screen")
+assert.equal(fallbackNotice(cachedDesktopEntries[0]).title,
+    "Usage from Claude Desktop, saved at time(2026-11-28T23:41:00Z)",
+    "the retained reading still names Claude Desktop and its save time")
+
+const signalProviderSource = mainQml.slice(
+    mainQml.indexOf("component SignalProviderView: Item"),
+    mainQml.indexOf("component CompactStrip: Item")
+)
+assert.match(mainQml, /updatedAt: usage\.updatedAt \|\| entry\.updatedAt \|\| "",\s*fallback: ProviderLogic\.usageFallback\(entry\),/,
+    "normalized entries carry the engine fallback marker next to the save time")
+assert.match(signalProviderSource,
+    /readonly property var fallbackNotice: root\.usageFallbackNotice\(root\.activeEntry\)/,
+    "the provider view builds the notice for the selected account")
+assert.match(signalProviderSource,
+    /id: signalFallbackNotice[\s\S]{0,300}visible: root\.popupState\.hasEntry && signalProviderView\.fallbackNotice !== null/,
+    "the notice shows only for a reading copied from another app")
+assert.match(signalProviderSource,
+    /text: signalProviderView\.fallbackNotice \? signalProviderView\.fallbackNotice\.title : ""[\s\S]{0,400}wrapMode: Text\.WordWrap[\s\S]{0,400}text: signalProviderView\.fallbackNotice \? signalProviderView\.fallbackNotice\.detail : ""[\s\S]{0,400}wrapMode: Text\.WordWrap/,
+    "the notice title and reason wrap instead of being cut")
+assert.ok(
+    signalProviderSource.indexOf("id: signalFallbackNotice") < signalProviderSource.indexOf('text: i18n("Quota usage")'),
+    "the notice sits above the quotas it explains"
+)
+
+// The real engine feeds the same path, so a change in the engine's fallback
+// shape or rate-limit wording fails here instead of hiding the notice.
+const desktopHome = fs.mkdtempSync(path.join(os.tmpdir(), "kodexbar-desktop-home-"))
+const desktopBin = fs.mkdtempSync(path.join(os.tmpdir(), "kodexbar-desktop-bin-"))
+let desktopEngineEntry
+let desktopEngineOutput = ""
+try {
+    const organization = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"
+    const writeSyntheticJson = (relative, value) => {
+        const target = path.join(desktopHome, relative)
+        fs.mkdirSync(path.dirname(target), { recursive: true })
+        fs.writeFileSync(target, JSON.stringify(value))
+    }
+    writeSyntheticJson(".claude/.credentials.json", { claudeAiOauth: { accessToken: "synthetic-token" } })
+    writeSyntheticJson(".claude.json", { oauthAccount: { organizationUuid: organization } })
+    writeSyntheticJson(".config/codexbar/config.json", { providers: [{ id: "claude", enabled: true }] })
+    writeSyntheticJson(".config/Claude/plan-usage-history.json", {
+        version: 2,
+        samples: [{ t: Date.now() - 3 * 60 * 1000, org: organization, u: { sd: 23 } }]
+    })
+    const engineEnv = {
+        ...process.env,
+        HOME: desktopHome,
+        PATH: desktopBin,
+        LANG: "C",
+        // The engine answers the usage request itself with HTTP 429 and opens no connection.
+        KODEXBAR_QUOTAS_FIXTURE_429: "1"
+    }
+    for (const key of ["BROWSER", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME",
+                       "XDG_DATA_HOME", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY",
+                       "ANTHROPIC_AUTH_TOKEN", "KODEXBAR_QUOTAS_READ_ONLY"]) {
+        delete engineEnv[key]
+    }
+    const engineResult = spawnSync(
+        python3Path,
+        [quotasEnginePath, "usage", "--format", "json", "--json-only", "--provider", "claude"],
+        { env: engineEnv, encoding: "utf8", timeout: 60000 }
+    )
+    desktopEngineOutput = `${engineResult.stdout || ""}${engineResult.stderr || ""}`
+    assert.equal(
+        engineResult.status,
+        0,
+        `kodexbar-quotas Claude Desktop exit ${engineResult.status}: ${engineResult.stderr || engineResult.error || engineResult.stdout}`
+    )
+    const engineEntries = JSON.parse(engineResult.stdout)
+    assert.equal(engineEntries.length, 1, "the rate-limited engine emits one Claude entry")
+    desktopEngineEntry = engineEntries[0]
+} finally {
+    fs.rmSync(desktopHome, { recursive: true, force: true })
+    fs.rmSync(desktopBin, { recursive: true, force: true })
+}
+assert.doesNotMatch(desktopEngineOutput, /synthetic-token/, "the engine never prints the synthetic token")
+assert.equal(desktopEngineEntry.source, "claude-desktop")
+assert.equal(desktopEngineEntry.error, undefined, "a Claude Desktop reading is not an error entry")
+const engineFallback = plain(context.usageFallback(desktopEngineEntry))
+assert.equal(engineFallback.source, "claude-desktop")
+assert.equal(engineFallback.reasonCategory, "rate_limit")
+assert.match(
+    engineFallback.reasonMessage,
+    /^Anthropic is rate limiting usage checks for this account\. KodexBar will check again on its own (?:in a few minutes|at \d{2}:\d{2})\.$/,
+    "the widget receives the engine's own rate-limit explanation"
+)
+const engineNotice = fallbackNotice({
+    provider: desktopEngineEntry.provider,
+    updatedAt: desktopEngineEntry.usage.updatedAt,
+    windowMetadata: {
+        primary: desktopEngineEntry.usage.primary,
+        weekly: desktopEngineEntry.usage.secondary,
+        tertiary: desktopEngineEntry.usage.tertiary
+    },
+    fallback: engineFallback
+})
+assert.equal(engineNotice.title, `Usage from Claude Desktop, saved at time(${desktopEngineEntry.usage.updatedAt})`)
+assert.equal(
+    engineNotice.detail,
+    `Direct reading unavailable. ${engineFallback.reasonMessage} Claude Desktop only saved the weekly figure, without reset times.`,
+    "the engine's weekly-only sample produces the weekly-only notice"
+)
