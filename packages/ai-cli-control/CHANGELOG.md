@@ -4,9 +4,14 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### Added
+
+- When the Claude usage endpoint gives no reading for an account, because it is rate limited with nothing saved or because it refuses the account with HTTP 403, the widget shows the weekly usage that Claude Desktop recorded for the same organization in the last hour, and the five-hour usage when Desktop recorded it. The entry is marked as Claude Desktop data with the time of the sample and keeps the original error. Linux only for now.
+
 ### Fixed
 
 - When Anthropic rate limits the Claude usage endpoint, the engine waits as long as its `Retry-After` header asks, up to six hours, instead of asking again every five minutes while the account is still limited. The message now says when the next check runs and no longer asks for a Refresh that could not skip the wait.
+- A Claude HTTP 403 marked `oauth_not_allowed_for_organization` now says that Anthropic does not allow OAuth sign-in for that organization, instead of a generic denial.
 
 ## 0.12.19, 2026-10-27
 
