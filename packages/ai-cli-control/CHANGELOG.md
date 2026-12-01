@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### Fixed
+
+- Background quota reads never open a browser. When a provider CLI could not renew its session, for example `agy` while the internet was down, it opened a Google sign-in tab on every refresh. Every browser opener of an upstream read, and of the background Claude Code refresh, now reaches a stub that only records the attempt. The engine stops that read and every process it started within a few seconds and reports a sign-in error, so the widget offers to sign in again. A timed-out upstream read also stops every process it started, so no `agy` keeps waiting in the background.
+
 ## 0.12.19, 2026-10-27
 
 ### Added

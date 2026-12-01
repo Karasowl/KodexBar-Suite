@@ -8,9 +8,13 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
+import shutil
+import signal
 import sqlite3
 import struct
 import subprocess
+import sys
 import tempfile
 import textwrap
 import threading
@@ -5196,6 +5200,319 @@ class QuotasEngineTests(unittest.TestCase):
             payload = json.loads(result.stdout.strip().splitlines()[0])
             self.assertEqual(payload["provider"], "claude")
             self.assertEqual(payload["profileId"], "work")
+
+
+@unittest.skipUnless(Path("/proc/self/stat").is_file(), "needs Linux /proc")
+class BrowserGuardTests(unittest.TestCase):
+    """Background quota reads never open a browser, even when agy asks for a sign-in."""
+
+    # Like agy without internet: the silent token refresh fails, so it opens a
+    # browser sign-in and waits for a callback that never comes.
+    FAKE_AGY = textwrap.dedent(
+        """
+        import subprocess, sys, time
+        subprocess.run(["xdg-open", "https://accounts.example.invalid/o/oauth2/auth"], check=False)
+        if sys.argv[1] == "sign-in":
+            time.sleep(60)
+        """
+    )
+    # Like codexbar: agy runs in a process group of its own and codexbar waits for it.
+    FAKE_UPSTREAM = textwrap.dedent(
+        """
+        import json, os, subprocess, sys
+        mode = os.environ["FAKE_AGY_MODE"]
+        agy = subprocess.Popen([sys.executable, "-c", AGY, mode], start_new_session=True)
+        raw = open(f"/proc/{agy.pid}/stat", "rb").read()
+        with open(os.environ["FAKE_AGY_PID_FILE"], "w", encoding="utf-8") as handle:
+            handle.write(f"{agy.pid} {raw[raw.rfind(b')') + 2:].split()[19].decode()}")
+        agy.wait()
+        if mode == "page-then-data":
+            print(json.dumps([{"provider": "antigravity", "source": "cli", "usage": {"identity": {}}}]))
+            raise SystemExit(0)
+        print(json.dumps([{"provider": "antigravity", "error": {"message": "auth timed out"}}]))
+        raise SystemExit(1)
+        """
+    )
+
+    def _env(self, root: Path, mode: str) -> dict[str, str]:
+        home = root / "home"
+        bin_dir = root / "bin"
+        runtime = root / "run"
+        config = home / ".config/codexbar/config.json"
+        config.parent.mkdir(parents=True)
+        config.write_text(
+            json.dumps({"providers": [{"id": "antigravity", "enabled": True}]}),
+            encoding="utf-8",
+        )
+        bin_dir.mkdir()
+        runtime.mkdir(mode=0o700)
+        upstream = bin_dir / "codexbar"
+        upstream.write_text(
+            "#!" + sys.executable + "\n" + f"AGY = {self.FAKE_AGY!r}\n" + self.FAKE_UPSTREAM,
+            encoding="utf-8",
+        )
+        upstream.chmod(0o755)
+        env = os.environ.copy()
+        for key in ("BROWSER", "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"):
+            env.pop(key, None)
+        # PATH holds only the fake codexbar, so a broken guard fails without any real opener.
+        env.update(
+            {
+                "HOME": str(home),
+                "PATH": str(bin_dir),
+                "XDG_RUNTIME_DIR": str(runtime),
+                "FAKE_AGY_MODE": mode,
+                "FAKE_AGY_PID_FILE": str(root / "agy.pid"),
+            }
+        )
+        return env
+
+    def _fake_agy(self, root: Path) -> tuple[int, int]:
+        pid, started = (root / "agy.pid").read_text(encoding="utf-8").split()
+        return int(pid), int(started)
+
+    def _assert_process_gone(self, pid: int, started: int) -> None:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            stat = quotas._process_stat(pid)
+            if stat is None or stat[0] == "Z" or stat[2] != started:
+                return
+            time.sleep(0.05)
+        os.kill(pid, signal.SIGKILL)
+        self.fail(f"process {pid} kept running after the read ended")
+
+    def _engine(self, env: dict[str, str], *arguments: str) -> tuple[subprocess.CompletedProcess[str], float]:
+        started = time.monotonic()
+        result = subprocess.run(
+            [sys.executable, str(ENGINE), "usage", *arguments],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+        return result, time.monotonic() - started
+
+    def test_offline_sign_in_is_blocked_and_reported_as_sign_in(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = self._env(root, "sign-in")
+            result, elapsed = self._engine(env, "--format", "json", "--json-only", "--provider", "antigravity")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            entry = json.loads(result.stdout)[0]
+            self.assertEqual(entry["provider"], "antigravity")
+            self.assertEqual(entry["error"]["category"], "authentication")
+            self.assertIs(entry["error"]["retryable"], False)
+            self.assertEqual(entry["error"]["message"], quotas.browser_sign_in_message("antigravity"))
+            # The fake agy waits 60 seconds. The read ends right after the grace period.
+            self.assertLess(elapsed, quotas.BROWSER_GUARD_GRACE_SECONDS + 7)
+            self._assert_process_gone(*self._fake_agy(root))
+            self.assertEqual(list((root / "run").glob("kodexbar-browser-guard-*")), [])
+
+    def test_a_read_that_opens_a_page_and_still_succeeds_keeps_its_data(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = self._env(root, "page-then-data")
+            result, _elapsed = self._engine(env, "--format", "json", "--json-only", "--provider", "antigravity")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            entry = json.loads(result.stdout)[0]
+            self.assertNotIn("error", entry)
+            self.assertEqual(entry["source"], "cli")
+
+    def test_delegated_usage_read_is_guarded_too(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = self._env(root, "sign-in")
+            result, elapsed = self._engine(env, "--provider", "antigravity", "--status")
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(quotas.browser_sign_in_message("antigravity"), result.stderr)
+            self.assertLess(elapsed, quotas.BROWSER_GUARD_GRACE_SECONDS + 7)
+            self._assert_process_gone(*self._fake_agy(root))
+            self.assertEqual(list((root / "run").glob("kodexbar-browser-guard-*")), [])
+
+    def test_timeout_stops_children_in_their_own_process_group(self) -> None:
+        script = textwrap.dedent(
+            """
+            import subprocess, sys, time
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+            raw = open(f"/proc/{child.pid}/stat", "rb").read()
+            with open(sys.argv[1], "w", encoding="utf-8") as handle:
+                handle.write(f"{child.pid} {raw[raw.rfind(b')') + 2:].split()[19].decode()}")
+            time.sleep(60)
+            """
+        )
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            os.environ, {"XDG_RUNTIME_DIR": directory}
+        ), patch.object(quotas, "PROCESS_TREE_STOP_SECONDS", 0.5):
+            pid_file = Path(directory) / "child.pid"
+            with self.assertRaises(subprocess.TimeoutExpired):
+                quotas.run_background_read([sys.executable, "-c", script, str(pid_file)], timeout=2)
+            pid, started = (int(value) for value in pid_file.read_text(encoding="utf-8").split())
+            self._assert_process_gone(pid, started)
+            self.assertEqual(list(Path(directory).glob("kodexbar-browser-guard-*")), [])
+
+    def test_guard_clears_desktop_hints_and_keeps_the_session_bus(self) -> None:
+        base = {
+            "PATH": "/usr/bin",
+            "DISPLAY": ":0",
+            "WAYLAND_DISPLAY": "wayland-0",
+            "WAYLAND_SOCKET": "3",
+            "XDG_CURRENT_DESKTOP": "KDE",
+            "KDE_FULL_SESSION": "true",
+            "KDE_SESSION_VERSION": "6",
+            "GNOME_DESKTOP_SESSION_ID": "this-is-deprecated",
+            "MATE_DESKTOP_SESSION_ID": "this-is-deprecated",
+            "DESKTOP_SESSION": "plasma",
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+        }
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"XDG_RUNTIME_DIR": directory}):
+            with quotas.browser_guard(base) as (env, marker):
+                for name in quotas.BROWSER_GUARD_CLEARED_VARIABLES:
+                    self.assertNotIn(name, env)
+                self.assertEqual(env["XDG_CURRENT_DESKTOP"], "X-Generic")
+                # agy reads its token through the keyring, which needs the session bus.
+                self.assertEqual(env["DBUS_SESSION_BUS_ADDRESS"], base["DBUS_SESSION_BUS_ADDRESS"])
+                stubs = Path(env["PATH"].split(os.pathsep)[0])
+                self.assertEqual(env["PATH"], f"{stubs}{os.pathsep}/usr/bin")
+                self.assertEqual(Path(env["BROWSER"]).parent, stubs)
+                self.assertEqual(stubs.parent.stat().st_mode & 0o777, 0o700)
+                for name in quotas.BROWSER_OPENER_COMMANDS:
+                    self.assertTrue(os.access(stubs / name, os.X_OK), name)
+                assert marker is not None
+                self.assertFalse(marker.exists())
+                opened = subprocess.run(
+                    [str(stubs / "xdg-open"), "https://accounts.example.invalid/"],
+                    env=env,
+                    check=False,
+                )
+                self.assertEqual(opened.returncode, 0)
+                self.assertTrue(marker.exists())
+                guard_directory = stubs.parent
+            self.assertFalse(guard_directory.exists())
+        self.assertEqual(base["DISPLAY"], ":0")
+
+    def test_guard_without_a_safe_directory_still_neutralizes_openers(self) -> None:
+        with patch.object(quotas, "_browser_guard_parent", return_value=None):
+            with quotas.browser_guard({"PATH": "/usr/bin", "DISPLAY": ":0"}) as (env, marker):
+                self.assertIsNone(marker)
+                self.assertEqual(env["BROWSER"], "true")
+                self.assertEqual(env["PATH"], "/usr/bin")
+                self.assertNotIn("DISPLAY", env)
+        # xdg-open splits BROWSER on spaces and colons, so such a directory is never used.
+        with tempfile.TemporaryDirectory(prefix="kodexbar guard ") as spaced, patch.dict(
+            os.environ, {"XDG_RUNTIME_DIR": spaced}
+        ):
+            self.assertNotEqual(quotas._browser_guard_parent(), spaced)
+        # A noexec mount cannot run the stub, so it is skipped too.
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            os.environ, {"XDG_RUNTIME_DIR": directory}
+        ), patch.object(quotas.os, "statvfs", return_value=os.statvfs_result((0,) * 8 + (8, 0))), patch.object(
+            quotas.os, "ST_NOEXEC", 8, create=True
+        ):
+            self.assertIsNone(quotas._browser_guard_parent())
+        # A guard that cannot be built never fails the read and leaves nothing behind.
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            os.environ, {"XDG_RUNTIME_DIR": directory}
+        ), patch.object(quotas.Path, "symlink_to", side_effect=OSError("no symlinks here")):
+            with quotas.browser_guard({"PATH": "/usr/bin"}) as (env, marker):
+                self.assertIsNone(marker)
+                self.assertEqual(env["BROWSER"], "true")
+            self.assertEqual(list(Path(directory).glob("kodexbar-browser-guard-*")), [])
+
+    def test_real_xdg_open_reaches_only_the_guard(self) -> None:
+        xdg_open = shutil.which("xdg-open")
+        if xdg_open is None:
+            self.skipTest("xdg-open is not installed")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tools = root / "tools"
+            runtime = root / "run"
+            tools.mkdir()
+            runtime.mkdir(mode=0o700)
+            hits = root / "launcher-hits"
+            for name in ("grep", "sed"):
+                real = shutil.which(name)
+                if real is None:
+                    self.skipTest(f"{name} is not installed")
+                (tools / name).symlink_to(real)
+            # Every launcher xdg-open could prefer over BROWSER only records the call.
+            # Nothing on this PATH can start a real browser, even if the guard broke.
+            for name in (
+                "kde-open", "kde-open5", "kde-open6", "kfmclient", "gio", "gvfs-open",
+                "gnome-open", "exo-open", "gtk-launch", "xdg-mime", "mimeopen", "run-mailcap",
+                "x-www-browser", "www-browser", "firefox", "chromium", "google-chrome",
+            ):
+                launcher = tools / name
+                launcher.write_text(
+                    f"#!/bin/sh\necho {name} >> {shlex.quote(str(hits))}\nexit 1\n",
+                    encoding="utf-8",
+                )
+                launcher.chmod(0o755)
+            # The variables of the Plasma session the widget really runs in.
+            base = {
+                "HOME": str(root / "home"),
+                "PATH": str(tools),
+                "XDG_DATA_DIRS": str(root / "share"),
+                "XDG_DATA_HOME": str(root / "data"),
+                "XDG_CONFIG_HOME": str(root / "config"),
+                "XDG_CONFIG_DIRS": str(root / "etc"),
+                "XDG_RUNTIME_DIR": str(runtime),
+                "DISPLAY": ":0",
+                "WAYLAND_DISPLAY": "wayland-0",
+                "XDG_CURRENT_DESKTOP": "KDE",
+                "KDE_FULL_SESSION": "true",
+                "KDE_SESSION_VERSION": "6",
+                "DESKTOP_SESSION": "plasma",
+            }
+            with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(runtime)}):
+                with quotas.browser_guard(base) as (env, marker):
+                    result = subprocess.run(
+                        [xdg_open, "https://accounts.example.invalid/o/oauth2/auth"],
+                        env=env,
+                        text=True,
+                        capture_output=True,
+                        timeout=20,
+                        check=False,
+                    )
+                    requested = marker is not None and marker.exists()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(requested)
+            self.assertFalse(hits.exists(), hits.read_text(encoding="utf-8") if hits.exists() else "")
+
+    def test_claude_code_refresh_runs_without_any_browser_opener(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            credentials = home / ".claude" / ".credentials.json"
+            credentials.parent.mkdir(parents=True)
+            credentials.write_text("{}", encoding="utf-8")
+            seen: dict[str, object] = {}
+
+            def fake_run(command, **kwargs):
+                seen["env"] = dict(kwargs["env"])
+                seen["stub"] = Path(kwargs["env"]["BROWSER"]).is_file()
+                return subprocess.CompletedProcess(command, 0)
+
+            with patch.dict(
+                os.environ,
+                {"XDG_RUNTIME_DIR": directory, "DISPLAY": ":0", "ANTHROPIC_API_KEY": "synthetic-key"},
+            ), patch.object(quotas, "claude_cli_executable", return_value="/usr/bin/claude"), patch.object(
+                quotas.subprocess, "run", side_effect=fake_run
+            ):
+                self.assertTrue(quotas.claude_cli_refresh(credentials, config_dir=home / ".claude"))
+            env = seen["env"]
+            assert isinstance(env, dict)
+            self.assertIs(seen["stub"], True)
+            self.assertNotIn("DISPLAY", env)
+            self.assertEqual(env["XDG_CURRENT_DESKTOP"], "X-Generic")
+            self.assertNotIn("ANTHROPIC_API_KEY", env)
+            self.assertEqual(env["CLAUDE_CONFIG_DIR"], str(home / ".claude"))
+            self.assertEqual(list(home.glob("kodexbar-browser-guard-*")), [])
+
+    def test_unknown_provider_gets_a_generic_sign_in_message(self) -> None:
+        message = quotas.browser_sign_in_message("opencodego")
+        self.assertTrue(message.startswith("Sign in to this provider again to see quotas."))
+        self.assertNotIn("run:", message)
+
 
 if __name__ == "__main__":
     unittest.main()
