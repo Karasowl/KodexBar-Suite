@@ -8,10 +8,12 @@ import json
 import math
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 import re
+import shlex
 import shutil
+import signal
 import sqlite3
 import struct
 import subprocess
@@ -1875,18 +1877,21 @@ def claude_cli_refresh(credentials_path: Path, config_dir: Path | None = None) -
     }
     if config_dir is not None:
         env["CLAUDE_CONFIG_DIR"] = str(Path(config_dir).expanduser())
+    # This refresh runs in the background too, so it must not start a browser sign-in.
+    guard = nullcontext((env, None)) if IS_WINDOWS else browser_guard(env)
     try:
-        subprocess.run(
-            [executable, "-p", "/cost", "--no-session-persistence"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            cwd=tempfile.gettempdir(),
-            env=env,
-            timeout=CLAUDE_CLI_REFRESH_TIMEOUT_SECONDS,
-            check=False,
-            **low_priority_spawn_kwargs(),
-        )
+        with guard as (child_env, _marker):
+            subprocess.run(
+                [executable, "-p", "/cost", "--no-session-persistence"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                cwd=tempfile.gettempdir(),
+                env=child_env,
+                timeout=CLAUDE_CLI_REFRESH_TIMEOUT_SECONDS,
+                check=False,
+                **low_priority_spawn_kwargs(),
+            )
     except (OSError, subprocess.SubprocessError):
         return False
     return True
@@ -6070,6 +6075,265 @@ def cost_json_response() -> int:
         release_cost_lock(lock)
 
 
+# Background quota reads must never open a browser. A provider CLI that cannot
+# renew its session silently starts an interactive browser sign-in instead. agy
+# does this when the internet is down, and because the widget polls every
+# minute, one outage on 2026-11-26 left a Google sign-in tab per minute. Every
+# upstream read therefore points each browser opener at a stub that only
+# records the attempt, and the read is stopped and reported as a sign-in error.
+BROWSER_GUARD_POLL_SECONDS = 0.2
+# A child may open a page and still finish its read, so it gets this long first.
+BROWSER_GUARD_GRACE_SECONDS = 3.0
+PROCESS_TREE_STOP_SECONDS = 2.0
+BROWSER_OPENER_COMMANDS = ("xdg-open", "x-www-browser", "www-browser", "sensible-browser")
+# xdg-open prefers a desktop launcher named by these hints over BROWSER, and
+# with a display it also launches the default https handler directly.
+BROWSER_GUARD_CLEARED_VARIABLES = (
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "WAYLAND_SOCKET",
+    "KDE_FULL_SESSION",
+    "KDE_SESSION_VERSION",
+    "GNOME_DESKTOP_SESSION_ID",
+    "MATE_DESKTOP_SESSION_ID",
+    "DESKTOP_SESSION",
+)
+# xdg-open splits BROWSER on colons and spaces, so the stub path avoids both.
+_BROWSER_GUARD_SAFE_PARENT = re.compile(r"/[A-Za-z0-9._/-]*")
+BROWSER_SIGN_IN_COMMANDS = {"antigravity": ("Antigravity", "agy")}
+
+
+class BrowserSignInBlocked(Exception):
+    """A background read asked for a browser, so it was stopped."""
+
+
+def browser_sign_in_message(provider: str) -> str:
+    """User-visible text for a read that wanted an interactive browser sign-in."""
+    known = BROWSER_SIGN_IN_COMMANDS.get(provider.lower())
+    if known is None:
+        request = "Sign in to this provider again to see quotas."
+    else:
+        request = f"Sign in to {known[0]} again to see quotas (run: {known[1]})."
+    return request + " If you are offline, they come back on their own once you reconnect."
+
+
+def _browser_guard_parent() -> str | None:
+    for candidate in (os.environ.get("XDG_RUNTIME_DIR"), tempfile.gettempdir(), "/tmp"):
+        if not (
+            candidate
+            and _BROWSER_GUARD_SAFE_PARENT.fullmatch(candidate)
+            and os.path.isdir(candidate)
+            and os.access(candidate, os.W_OK | os.X_OK)
+        ):
+            continue
+        try:
+            # The stub must be executable, so a noexec mount cannot hold it.
+            if os.statvfs(candidate).f_flag & getattr(os, "ST_NOEXEC", 0):
+                continue
+        except OSError:
+            continue
+        return candidate
+    return None
+
+
+@contextmanager
+def browser_guard(base_environment: dict[str, str] | None = None):
+    """Yield an environment where no child can open a browser, plus the marker
+    file that appears when one tries. The marker is None when no private
+    directory is available, and then openers are only neutralized."""
+    environment = dict(os.environ if base_environment is None else base_environment)
+    for name in BROWSER_GUARD_CLEARED_VARIABLES:
+        environment.pop(name, None)
+    # X-Generic makes xdg-open skip every desktop launcher and run BROWSER.
+    environment["XDG_CURRENT_DESKTOP"] = "X-Generic"
+    directory = _install_browser_guard()
+    if directory is None:
+        environment["BROWSER"] = "true"
+        yield environment, None
+        return
+    try:
+        stubs = directory / "bin"
+        environment["BROWSER"] = str(stubs / "kodexbar-browser-guard")
+        environment["PATH"] = os.pathsep.join(filter(None, (str(stubs), environment.get("PATH"))))
+        yield environment, directory / "browser-requested"
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def _install_browser_guard() -> Path | None:
+    """Create a private directory with the opener stubs, or None when that fails."""
+    parent = _browser_guard_parent()
+    if parent is None:
+        return None
+    directory: Path | None = None
+    try:
+        directory = Path(tempfile.mkdtemp(prefix="kodexbar-browser-guard-", dir=parent))
+        stubs = directory / "bin"
+        stubs.mkdir()
+        stub = stubs / "kodexbar-browser-guard"
+        stub.write_text(
+            "#!/bin/sh\n"
+            "# A KodexBar background quota read tried to open a browser.\n"
+            f": 2>/dev/null > {shlex.quote(str(directory / 'browser-requested'))}\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o700)
+        for name in BROWSER_OPENER_COMMANDS:
+            (stubs / name).symlink_to(stub.name)
+    except OSError:
+        if directory is not None:
+            shutil.rmtree(directory, ignore_errors=True)
+        return None
+    return directory
+
+
+def _process_stat(pid: int) -> tuple[str, int, int] | None:
+    """Return (state, parent pid, start time) from /proc, or None when unavailable."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as handle:
+            raw = handle.read()
+    except OSError:
+        return None
+    # The command name may hold spaces or parentheses. The fields after the last ")" are fixed.
+    fields = raw[raw.rfind(b")") + 2 :].split()
+    try:
+        return fields[0].decode("ascii", "replace"), int(fields[1]), int(fields[19])
+    except (IndexError, ValueError):
+        return None
+
+
+def process_descendants(root: int) -> list[tuple[int, int]]:
+    """Snapshot (pid, start time) of every descendant of root, children before parents."""
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return []
+    children: dict[int, list[tuple[int, int]]] = {}
+    for name in names:
+        if not name.isdigit():
+            continue
+        stat = _process_stat(int(name))
+        if stat is not None:
+            children.setdefault(stat[1], []).append((int(name), stat[2]))
+    found: list[tuple[int, int]] = []
+    pending = [root]
+    seen = {root}
+    while pending:
+        for child in children.get(pending.pop(), []):
+            if child[0] not in seen:
+                seen.add(child[0])
+                found.append(child)
+                pending.append(child[0])
+    return found[::-1]
+
+
+def _running(processes: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Keep the processes that still run, skipping zombies and reused process ids."""
+    running = []
+    for pid, started in processes:
+        stat = _process_stat(pid)
+        if stat is not None and stat[0] != "Z" and stat[2] == started:
+            running.append((pid, started))
+    return running
+
+
+def _signal_processes(processes: list[tuple[int, int]], signum: int) -> None:
+    for pid, _started in _running(processes):
+        try:
+            os.kill(pid, signum)
+        except OSError:
+            pass
+
+
+def stop_process_tree(process: subprocess.Popen[str]) -> None:
+    """Stop a read and everything it started, also children in their own process group.
+
+    codexbar starts agy in a new process group, so killing codexbar alone leaves
+    agy waiting for its sign-in. Children stop first, so codexbar sees them exit
+    and removes its own temporary files.
+    """
+    if process.poll() is not None:
+        return
+    descendants = process_descendants(process.pid)
+    _signal_processes(descendants, signal.SIGTERM)
+    try:
+        process.wait(timeout=PROCESS_TREE_STOP_SECONDS)
+    except subprocess.TimeoutExpired:
+        process.terminate()
+        try:
+            process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+    deadline = time.monotonic() + 1
+    while _running(descendants) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    _signal_processes(descendants, signal.SIGKILL)
+
+
+def _await_background_read(
+    process: subprocess.Popen[str],
+    command: list[str],
+    timeout: float | None,
+    marker: Path | None,
+) -> subprocess.CompletedProcess[str]:
+    deadline = None if timeout is None else time.monotonic() + timeout
+    grace_deadline: float | None = None
+    while True:
+        try:
+            stdout, stderr = process.communicate(timeout=BROWSER_GUARD_POLL_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
+        else:
+            requested = grace_deadline is not None or (marker is not None and marker.exists())
+            if requested and process.returncode != 0:
+                raise BrowserSignInBlocked(command[0])
+            return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+        now = time.monotonic()
+        if grace_deadline is None and marker is not None and marker.exists():
+            grace_deadline = now + BROWSER_GUARD_GRACE_SECONDS
+        expired = deadline is not None and now >= deadline
+        if grace_deadline is not None and (expired or now >= grace_deadline):
+            raise BrowserSignInBlocked(command[0])
+        if expired:
+            raise subprocess.TimeoutExpired(command, timeout)
+
+
+def run_background_read(
+    command: list[str],
+    *,
+    timeout: float | None,
+    capture: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    """Run an upstream read that can never open a browser.
+
+    Raises BrowserSignInBlocked when a child asks for a browser and the read does
+    not succeed within BROWSER_GUARD_GRACE_SECONDS, and subprocess.TimeoutExpired
+    after timeout. Both stop the whole process tree.
+    """
+    if IS_WINDOWS:
+        # Windows has no xdg-open and no /proc, so the plain call stays.
+        return subprocess.run(command, capture_output=capture, text=True, timeout=timeout, check=False)
+    pipe = subprocess.PIPE if capture else None
+    with browser_guard() as (environment, marker):
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=pipe,
+            stderr=pipe,
+            text=True,
+            env=environment,
+        )
+        try:
+            return _await_background_read(process, command, timeout, marker)
+        finally:
+            stop_process_tree(process)
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    stream.close()
+
+
 def upstream_entries(provider: str, source: str | None) -> list[Any]:
     executable = upstream_path()
     if executable is None:
@@ -6078,7 +6342,9 @@ def upstream_entries(provider: str, source: str | None) -> list[Any]:
     if source:
         command.extend(["--source", source])
     try:
-        completed = subprocess.run(command, capture_output=True, text=True, timeout=TIMEOUT_SECONDS, check=False)
+        completed = run_background_read(command, timeout=TIMEOUT_SECONDS)
+    except BrowserSignInBlocked as error:
+        raise FetchFallback(browser_sign_in_message(provider), "authentication", False) from error
     except subprocess.TimeoutExpired as error:
         raise FetchFallback(
             f"upstream codexbar timed out after {TIMEOUT_SECONDS} seconds",
@@ -6720,7 +6986,15 @@ def delegate_whole_call(arguments: list[str], executable: str | None = None) -> 
     if resolved is None:
         print("kodexbar-quotas: upstream codexbar is not installed", file=sys.stderr)
         return 127
-    return subprocess.call([resolved, *arguments])
+    if arguments[:1] != ["usage"]:
+        return subprocess.call([resolved, *arguments])
+    # The widget runs usage reads in the background, so they get the browser guard too.
+    try:
+        return run_background_read([resolved, *arguments], timeout=None, capture=False).returncode
+    except BrowserSignInBlocked:
+        provider = arguments[arguments.index("--provider") + 1] if "--provider" in arguments[:-1] else ""
+        print(f"kodexbar-quotas: {browser_sign_in_message(provider)}", file=sys.stderr)
+        return 1
 
 
 def print_json(value: Any, pretty: bool) -> None:
