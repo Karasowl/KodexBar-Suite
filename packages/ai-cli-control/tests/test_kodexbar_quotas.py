@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.request import ProxyHandler
 import json
@@ -5196,6 +5198,236 @@ class QuotasEngineTests(unittest.TestCase):
             payload = json.loads(result.stdout.strip().splitlines()[0])
             self.assertEqual(payload["provider"], "claude")
             self.assertEqual(payload["profileId"], "work")
+
+
+class ClaudeCrossedAccountTests(unittest.TestCase):
+    """A Claude row signed in to another row's account says so instead of repeating its quota."""
+
+    def setUp(self) -> None:
+        cli = patch.object(quotas, "claude_cli_executable", return_value=None)
+        cli.start()
+        self.addCleanup(cli.stop)
+        isolated = tempfile.TemporaryDirectory()
+        self.addCleanup(isolated.cleanup)
+        self.home = Path(isolated.name)
+        home = patch.object(quotas, "home_directory", return_value=self.home)
+        home.start()
+        self.addCleanup(home.stop)
+        read_only = patch.dict(os.environ, {"KODEXBAR_QUOTAS_READ_ONLY": ""})
+        read_only.start()
+        self.addCleanup(read_only.stop)
+        self.second_dir = self.home / ".claude-second"
+        self.third_dir = self.home / ".claude-third"
+        self.profiles = [
+            quotas.ProviderProfile("claude", "default", "C1", quotas.CredentialSource(kind="default"), 0, 0),
+            quotas.ProviderProfile(
+                "claude", "second", "C2",
+                quotas.CredentialSource(kind="claude-config-dir", config_dir=self.second_dir), 0, 1,
+            ),
+            quotas.ProviderProfile(
+                "claude", "third", "C3",
+                quotas.CredentialSource(kind="claude-config-dir", config_dir=self.third_dir), 0, 2,
+            ),
+        ]
+
+    def sign_in(self, folder: Path | None, account: str) -> None:
+        path = self.home / ".claude.json" if folder is None else folder / ".claude.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "numStartups": 3,
+                    "oauthAccount": {
+                        "accountUuid": f"account-{account}",
+                        # Built at runtime so the repository scan for e-mail addresses stays clean.
+                        "emailAddress": "@".join((account, "example.com")),
+                        "organizationUuid": f"organization-{account}",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def sign_in_everyone(self) -> None:
+        self.sign_in(None, "first")
+        self.sign_in(self.second_dir, "second")
+        self.sign_in(self.third_dir, "third")
+
+    def test_row_that_takes_another_rows_account_is_named_and_not_read(self) -> None:
+        self.sign_in_everyone()
+        self.assertEqual(quotas.check_claude_profile_accounts(self.profiles), {})
+
+        saved = quotas.claude_saved_usage_path()
+        saved.parent.mkdir(parents=True, exist_ok=True)
+        saved.write_text(json.dumps({"fetchedAtMs": int(time.time() * 1000), "utilization": {}}), encoding="utf-8")
+        quotas.note_claude_usage_poll()
+        self.sign_in(None, "third")
+
+        crossed = quotas.check_claude_profile_accounts(self.profiles)
+        self.assertEqual(list(crossed), [("claude", "default")])
+        message = crossed[("claude", "default")]
+        self.assertIn("C1 is signed in with C3's Claude account", message)
+        self.assertIn("run: claude auth login", message)
+        self.assertFalse(saved.exists(), "the quota saved under the previous account must be dropped")
+        self.assertFalse(quotas.claude_usage_poll_cooling())
+
+        reads: list[Path | None] = []
+
+        def fake_fetch(home=None, *, config_dir=None):
+            reads.append(config_dir)
+            return quotas.map_claude_usage({"five_hour": {"utilization": 1}})
+
+        with patch.object(quotas, "fetch_claude", side_effect=fake_fetch):
+            entries = quotas.fetch_profiles(self.profiles, None, crossed=crossed)
+
+        self.assertEqual([entry["profileId"] for entry in entries], ["default", "second", "third"])
+        self.assertEqual(entries[0]["profileLabel"], "C1")
+        self.assertEqual(entries[0]["error"]["category"], "account_mismatch")
+        self.assertFalse(entries[0]["error"]["retryable"])
+        self.assertEqual(entries[0]["error"]["message"], message)
+        self.assertNotIn("usage", entries[0])
+        self.assertIn("usage", entries[2])
+        self.assertNotIn(None, reads, "the crossed row must not spend another account's quota check")
+        self.assertEqual(len(reads), 2)
+
+        self.sign_in(None, "first")
+        self.assertEqual(quotas.check_claude_profile_accounts(self.profiles), {})
+
+    def test_owner_row_keeps_its_quota_and_names_survive_a_config_dir_row(self) -> None:
+        self.sign_in_everyone()
+        quotas.check_claude_profile_accounts(self.profiles)
+        self.sign_in(self.third_dir, "first")
+
+        crossed = quotas.check_claude_profile_accounts(self.profiles)
+
+        self.assertEqual(list(crossed), [("claude", "third")])
+        message = crossed[("claude", "third")]
+        self.assertIn("C3 is signed in with C1's Claude account", message)
+        self.assertIn(f"CLAUDE_CONFIG_DIR={self.third_dir} claude auth login", message)
+
+    def test_rows_sharing_an_account_without_history_are_all_told(self) -> None:
+        self.sign_in(None, "first")
+        self.sign_in(self.second_dir, "first")
+        self.sign_in(self.third_dir, "third")
+
+        crossed = quotas.check_claude_profile_accounts(self.profiles)
+
+        self.assertEqual(sorted(crossed), [("claude", "default"), ("claude", "second")])
+        self.assertIn("C1 and C2 are signed in with the same Claude account", crossed[("claude", "default")])
+        self.assertIn("C2 and C1 are signed in with the same Claude account", crossed[("claude", "second")])
+
+    def test_rows_moving_to_a_third_account_blame_no_owner(self) -> None:
+        self.sign_in_everyone()
+        quotas.check_claude_profile_accounts(self.profiles)
+        self.sign_in(None, "elsewhere")
+        self.sign_in(self.second_dir, "elsewhere")
+
+        crossed = quotas.check_claude_profile_accounts(self.profiles)
+
+        self.assertEqual(sorted(crossed), [("claude", "default"), ("claude", "second")])
+        for message in crossed.values():
+            self.assertIn("are signed in with the same Claude account", message)
+            self.assertNotIn("'s Claude account", message)
+
+    def test_deliberate_switch_to_an_unused_account_is_accepted(self) -> None:
+        self.sign_in_everyone()
+        quotas.check_claude_profile_accounts(self.profiles)
+        self.sign_in(None, "brand-new")
+
+        self.assertEqual(quotas.check_claude_profile_accounts(self.profiles), {})
+        self.sign_in(self.third_dir, "brand-new")
+        crossed = quotas.check_claude_profile_accounts(self.profiles)
+        self.assertEqual(list(crossed), [("claude", "third")])
+        self.assertIn("C3 is signed in with C1's Claude account", crossed[("claude", "third")])
+
+    def test_rows_without_a_signed_in_folder_are_left_alone(self) -> None:
+        self.sign_in(None, "first")
+        self.assertEqual(quotas.check_claude_profile_accounts(self.profiles), {})
+        self.assertEqual(quotas.check_claude_profile_accounts([]), {})
+        codex = quotas.ProviderProfile("codex", "default", None, quotas.CredentialSource(kind="default"), 0, 0)
+        self.assertEqual(quotas.check_claude_profile_accounts([codex]), {})
+
+    def test_state_keeps_no_email_or_account_id(self) -> None:
+        self.sign_in_everyone()
+        quotas.check_claude_profile_accounts(self.profiles)
+        stored = quotas.claude_account_state_path().read_text(encoding="utf-8")
+        self.assertNotIn("@", stored)
+        self.assertNotIn("account-", stored)
+        self.assertNotIn("organization-", stored)
+        self.assertEqual(json.loads(stored)["version"], quotas.CLAUDE_ACCOUNT_STATE_VERSION)
+
+    def test_read_only_runs_report_without_writing(self) -> None:
+        self.sign_in(None, "first")
+        self.sign_in(self.second_dir, "first")
+        with patch.dict(os.environ, {"KODEXBAR_QUOTAS_READ_ONLY": "1"}):
+            crossed = quotas.check_claude_profile_accounts(self.profiles)
+        self.assertEqual(len(crossed), 2)
+        self.assertFalse(quotas.claude_account_state_path().exists())
+
+    def test_unreadable_state_is_treated_as_no_history(self) -> None:
+        self.sign_in(None, "first")
+        self.sign_in(self.second_dir, "first")
+        state = quotas.claude_account_state_path()
+        state.parent.mkdir(parents=True, exist_ok=True)
+        state.write_text("{not json", encoding="utf-8")
+        crossed = quotas.check_claude_profile_accounts(self.profiles)
+        self.assertEqual(len(crossed), 2)
+        self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["version"], 1)
+
+    def test_login_hint_quotes_folders_with_spaces(self) -> None:
+        profile = quotas.ProviderProfile(
+            "claude", "spaced", "Work",
+            quotas.CredentialSource(kind="claude-config-dir", config_dir=Path("/tmp/my claude")), 0, 0,
+        )
+        with patch.object(quotas, "IS_WINDOWS", False):
+            self.assertEqual(
+                quotas.claude_profile_login_hint(profile),
+                "CLAUDE_CONFIG_DIR='/tmp/my claude' claude auth login",
+            )
+        with patch.object(quotas, "IS_WINDOWS", True):
+            self.assertIn('$env:CLAUDE_CONFIG_DIR="', quotas.claude_profile_login_hint(profile))
+
+    def test_usage_command_reports_the_crossed_row(self) -> None:
+        self.sign_in_everyone()
+        config = self.home / ".config" / "kodexbar-suite" / "profiles.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "providers": {
+                        "claude": {
+                            "profiles": [
+                                {"id": "default", "label": "C1", "credentialSource": {"kind": "default"}},
+                                {
+                                    "id": "third",
+                                    "label": "C3",
+                                    "credentialSource": {"kind": "claude-config-dir", "configDir": str(self.third_dir)},
+                                },
+                            ]
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        def run_usage() -> list[dict]:
+            output = io.StringIO()
+            with patch.object(quotas, "ensure_auto_config"), patch.object(
+                quotas, "fetch_claude", return_value=quotas.map_claude_usage({"five_hour": {"utilization": 1}})
+            ), contextlib.redirect_stdout(output):
+                self.assertEqual(quotas.main(["usage", "--provider", "claude", "--json"]), 0)
+            return json.loads(output.getvalue())
+
+        self.assertTrue(all("usage" in entry for entry in run_usage()))
+        self.sign_in(None, "third")
+        entries = run_usage()
+        self.assertEqual(entries[0]["profileId"], "default")
+        self.assertEqual(entries[0]["error"]["category"], "account_mismatch")
+        self.assertIn("C1 is signed in with C3's Claude account", entries[0]["error"]["message"])
+        self.assertIn("usage", entries[1])
+
 
 if __name__ == "__main__":
     unittest.main()

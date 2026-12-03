@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### Fixed
+
+- A Claude row whose folder gets signed in to another row's account now says so, for example "C1 is signed in with C3's Claude account", instead of showing the other account's quota. That row is not read until it signs back in, and the quota it saved under the other account is dropped.
+
 ## 0.12.19, 2026-10-27
 
 ### Added
