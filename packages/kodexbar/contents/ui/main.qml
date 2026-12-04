@@ -2786,7 +2786,9 @@ PlasmoidItem {
                     spacing: 5
 
                     PlasmaComponents.Label {
-                        text: i18n("Couldn't load usage")
+                        text: root.popupState.hasEntry && root.activeEntry.errorCategory === "account_mismatch"
+                            ? i18n("Signed in with another account")
+                            : i18n("Couldn't load usage")
                         color: root.errorColor
                         font.family: root.designFont
                         font.pixelSize: 15
@@ -4324,7 +4326,9 @@ PlasmoidItem {
                                         spacing: 3
 
                                         PlasmaComponents.Label {
-                                            text: i18n("Couldn't load usage · ERR")
+                                            text: root.popupState.hasEntry && root.activeEntry.errorCategory === "account_mismatch"
+                                                ? i18n("Signed in with another account")
+                                                : i18n("Couldn't load usage · ERR")
                                             color: root.th("#ff8888")
                                             font.family: root.designFont
                                             font.pixelSize: 13

@@ -6616,8 +6616,260 @@ def fetch_provider(
     return stamp(fallback_entry(normalized, source))
 
 
-def fetch_profile(profile: ProviderProfile, source: str | None, home: Path | None = None) -> list[Any]:
+# --- Claude rows signed in to another row's account ---
+#
+# Any program that starts Claude Code without CLAUDE_CONFIG_DIR writes into the
+# default folder. When it carries another account's sign-in, the default row
+# starts showing that other account's quota. KodexBar remembers which account
+# each row had while it was the only row with it, so it can tell which row
+# changed and say so instead of repeating another account's numbers.
+
+CLAUDE_ACCOUNT_MISMATCH_CATEGORY = "account_mismatch"
+CLAUDE_ACCOUNT_STATE_VERSION = 1
+
+
+def claude_account_state_path(home: Path | None = None) -> Path:
+    return user_config_directory(home) / "kodexbar-suite" / "claude-accounts.json"
+
+
+def _claude_profile_config_dir(profile: ProviderProfile) -> Path | None:
+    source = profile.credential_source
+    if source.kind == "claude-config-dir" and source.config_dir is not None:
+        return Path(source.config_dir).expanduser()
+    return None
+
+
+def claude_profile_account(profile: ProviderProfile, home: Path | None = None) -> str | None:
+    """Fingerprint of the account this row's Claude folder is signed in to, or None.
+
+    Reads only the account block Claude Code keeps in its config, never the
+    credentials. Only a hash is kept, so no e-mail address or account id is stored.
+    """
+    config_dir = _claude_profile_config_dir(profile)
+    path = config_dir / ".claude.json" if config_dir is not None else claude_user_config_path(home)
+    try:
+        config = read_json(path)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError, ValueError):
+        return None
+    account = config.get("oauthAccount") if isinstance(config, dict) else None
+    if not isinstance(account, dict):
+        return None
+    person = account.get("accountUuid") or account.get("emailAddress")
+    if not isinstance(person, str) or not person.strip():
+        return None
+    organization = account.get("organizationUuid")
+    organization_text = organization.strip().lower() if isinstance(organization, str) else ""
+    key = f"{person.strip().lower()}|{organization_text}"
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+
+
+def _claude_profile_name(profile: ProviderProfile) -> str:
+    return profile.profile_label or profile.profile_id
+
+
+def _join_profile_names(names: list[str]) -> str:
+    if len(names) <= 1:
+        return "".join(names)
+    return ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def claude_profile_login_hint(profile: ProviderProfile) -> str:
+    config_dir = _claude_profile_config_dir(profile)
+    if config_dir is None:
+        return "claude auth login"
+    if IS_WINDOWS:
+        return f'$env:CLAUDE_CONFIG_DIR="{config_dir}"; claude auth login'
+    text = str(config_dir)
+    if not re.fullmatch(r"[A-Za-z0-9_./~+-]+", text):
+        text = "'" + text.replace("'", "'\\''") + "'"
+    return f"CLAUDE_CONFIG_DIR={text} claude auth login"
+
+
+def claude_account_owned_message(profile: ProviderProfile, owners: list[ProviderProfile]) -> str:
+    name = _claude_profile_name(profile)
+    others = _join_profile_names([_claude_profile_name(owner) for owner in owners])
+    return (
+        f"{name} is signed in with {others}'s Claude account, so this row would show "
+        f"{others}'s quota. Sign {name} back in to its own account "
+        f"(run: {claude_profile_login_hint(profile)})."
+    )
+
+
+def claude_account_shared_message(profile: ProviderProfile, others: list[ProviderProfile]) -> str:
+    name = _claude_profile_name(profile)
+    names = _join_profile_names([name] + [_claude_profile_name(other) for other in others])
+    return (
+        f"{names} are signed in with the same Claude account, so these rows "
+        f"would show the same quota. If {name} should use another account, sign it in "
+        f"again (run: {claude_profile_login_hint(profile)})."
+    )
+
+
+def _read_claude_account_state(home: Path | None) -> dict[str, dict[str, str]]:
+    try:
+        payload = read_json(claude_account_state_path(home))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError, ValueError):
+        return {}
+    if not isinstance(payload, dict) or payload.get("version") != CLAUDE_ACCOUNT_STATE_VERSION:
+        return {}
+    rows = payload.get("profiles")
+    if not isinstance(rows, dict):
+        return {}
+    state: dict[str, dict[str, str]] = {}
+    for profile_id, row in rows.items():
+        if not isinstance(profile_id, str) or not isinstance(row, dict):
+            continue
+        kept = {
+            key: value
+            for key, value in row.items()
+            if key in ("own", "seen") and isinstance(value, str) and value
+        }
+        if kept:
+            state[profile_id] = kept
+    return state
+
+
+def _write_claude_account_state(home: Path | None, state: dict[str, dict[str, str]]) -> None:
+    path = claude_account_state_path(home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary_name = tempfile.mkstemp(prefix=".claude-accounts.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(
+                {"version": CLAUDE_ACCOUNT_STATE_VERSION, "profiles": state},
+                handle,
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_name, path)
+    finally:
+        try:
+            os.unlink(temporary_name)
+        except FileNotFoundError:
+            pass
+
+
+def _forget_claude_usage_of_previous_account(profile: ProviderProfile, home: Path | None) -> None:
+    """Drop the quota and cooldown KodexBar saved while this folder had another account."""
+    config_dir = _claude_profile_config_dir(profile)
+    for path in (
+        claude_saved_usage_path(home, config_dir=config_dir),
+        claude_usage_poll_path(home, config_dir=config_dir),
+    ):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def judge_claude_profile_accounts(
+    profiles: list[ProviderProfile],
+    accounts: dict[str, str],
+    state: dict[str, dict[str, str]],
+) -> dict[str, str]:
+    """Message for every Claude row that would repeat another row's account.
+
+    ``accounts`` maps profile id to the current account fingerprint and
+    ``state`` holds the account each row had while it was the only one with it.
+    When exactly one row in the group owned the account, the others are the
+    rows that changed. When that cannot be told, every row in the group is told.
+    """
+    groups: dict[str, list[ProviderProfile]] = {}
+    for profile in profiles:
+        fingerprint = accounts.get(profile.profile_id)
+        if fingerprint is not None:
+            groups.setdefault(fingerprint, []).append(profile)
+    messages: dict[str, str] = {}
+    for fingerprint, members in groups.items():
+        if len(members) < 2:
+            continue
+        owners = [m for m in members if state.get(m.profile_id, {}).get("own") == fingerprint]
+        if len(owners) == 1:
+            for member in members:
+                if member is not owners[0]:
+                    messages[member.profile_id] = claude_account_owned_message(member, owners)
+            continue
+        for member in members:
+            others = [other for other in members if other is not member]
+            messages[member.profile_id] = claude_account_shared_message(member, others)
+    return messages
+
+
+def check_claude_profile_accounts(
+    profiles: list[ProviderProfile],
+    home: Path | None = None,
+) -> dict[tuple[str, str], str]:
+    """Find Claude rows signed in to another row's account before any quota is read.
+
+    Also forgets the quota a row saved under its previous account, so a row that
+    signs back in never shows the other account's numbers from the cache.
+    """
+    claude_rows = [p for p in profiles if p.provider == "claude"]
+    if not claude_rows:
+        return {}
+    accounts: dict[str, str] = {}
+    for profile in claude_rows:
+        fingerprint = claude_profile_account(profile, home)
+        if fingerprint is not None:
+            accounts[profile.profile_id] = fingerprint
+    if not accounts:
+        return {}
+    writable = not quota_read_only()
+
+    def evaluate(state: dict[str, dict[str, str]]) -> dict[str, str]:
+        messages = judge_claude_profile_accounts(claude_rows, accounts, state)
+        if not writable:
+            return messages
+        before = json.dumps(state, sort_keys=True)
+        counts: dict[str, int] = {}
+        for fingerprint in accounts.values():
+            counts[fingerprint] = counts.get(fingerprint, 0) + 1
+        for profile in claude_rows:
+            fingerprint = accounts.get(profile.profile_id)
+            if fingerprint is None:
+                continue
+            row = state.setdefault(profile.profile_id, {})
+            if row.get("seen") not in (None, fingerprint):
+                _forget_claude_usage_of_previous_account(profile, home)
+            row["seen"] = fingerprint
+            if counts[fingerprint] == 1:
+                row["own"] = fingerprint
+        if json.dumps(state, sort_keys=True) != before:
+            _write_claude_account_state(home, state)
+        return messages
+
+    try:
+        if writable:
+            lock = claude_account_state_path(home).with_name("claude-accounts.lock")
+            with _exclusive_file_lock(lock):
+                messages = evaluate(_read_claude_account_state(home))
+        else:
+            messages = evaluate(_read_claude_account_state(home))
+    except OSError:
+        messages = judge_claude_profile_accounts(claude_rows, accounts, _read_claude_account_state(home))
+    return {("claude", profile_id): message for profile_id, message in messages.items()}
+
+
+def claude_account_mismatch_entry(profile: ProviderProfile, message: str) -> dict[str, Any]:
+    return stamp_profile_fields(
+        provider_error(profile.provider, "claude", message, CLAUDE_ACCOUNT_MISMATCH_CATEGORY, False),
+        profile,
+    )
+
+
+def fetch_profile(
+    profile: ProviderProfile,
+    source: str | None,
+    home: Path | None = None,
+    crossed: dict[tuple[str, str], str] | None = None,
+) -> list[Any]:
     """Fetch one configured profile; never lets unexpected exceptions escape unstamped."""
+    notice = (crossed or {}).get((profile.provider, profile.profile_id))
+    if notice is not None:
+        # Reading this row would spend another account's quota check and show its numbers.
+        return [claude_account_mismatch_entry(profile, notice)]
     try:
         return fetch_provider(profile.provider, source, home, profile=profile)
     except Exception:
@@ -6639,18 +6891,19 @@ def fetch_profiles(
     profiles: list[ProviderProfile],
     source: str | None,
     home: Path | None = None,
+    crossed: dict[tuple[str, str], str] | None = None,
 ) -> list[Any]:
     """Fetch many profiles with bounded parallelism, preserving provider then profile order."""
     if not profiles:
         return []
     if len(profiles) == 1:
-        return fetch_profile(profiles[0], source, home)
+        return fetch_profile(profiles[0], source, home, crossed)
 
     results: dict[int, list[Any]] = {}
     workers = min(PROFILE_FETCH_MAX_WORKERS, len(profiles))
     with ThreadPoolExecutor(max_workers=workers) as executor:
         future_map = {
-            executor.submit(fetch_profile, profile, source, home): index
+            executor.submit(fetch_profile, profile, source, home, crossed): index
             for index, profile in enumerate(profiles)
         }
         for future in as_completed(future_map):
@@ -7212,8 +7465,13 @@ def main(arguments: list[str]) -> int:
         except ProfilesConfigError as error:
             print_json([profiles_config_error_entry(error.message)], pretty)
             return 0
+        # A Claude row signed in to another row's account is reported, not read.
+        crossed = check_claude_profile_accounts(targets)
         # Native providers fetch per profile; passthrough providers still go through fetch_provider.
-        usage_entries = fetch_profiles(targets, source)
+        if crossed:
+            usage_entries = fetch_profiles(targets, source, crossed=crossed)
+        else:
+            usage_entries = fetch_profiles(targets, source)
         print_json(usage_entries, pretty)
         return 0
 
