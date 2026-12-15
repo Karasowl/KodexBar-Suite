@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### Fixed
+
+- "Sign in again" in the popup signs that row in to its own folder. Before, it always signed in to the default Claude folder, so pressing it on a second Claude row put that account in the first row and left the second row signed out. Codex and Grok rows get their own folder the same way.
+
 ## 0.12.19, 2026-10-27
 
 ### Added

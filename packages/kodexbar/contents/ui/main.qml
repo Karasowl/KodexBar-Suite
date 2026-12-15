@@ -1805,14 +1805,29 @@ PlasmoidItem {
         beginUsageRefresh(providerCandidates([id]))
     }
 
-    function launchLoginCommand(argv, provider) {
+    // Providers whose rows can be separate accounts with their own sign-in folder.
+    // The engine knows each row's folder, so it opens that row's sign-in.
+    readonly property var profileLoginProviders: ({ "codex": true, "claude": true, "grok": true })
+
+    function launchLoginCommand(argv, provider, profileId) {
         if (!argv || !(argv instanceof Array) || argv.length === 0) {
             return
         }
-        pendingLoginProvider = ProviderLogic.providerId(provider || "")
-        var command = "konsole --hold -e"
-        for (var i = 0; i < argv.length; i++) {
-            command += " " + shellQuote(argv[i])
+        var id = ProviderLogic.providerId(provider || "")
+        var profile = String(profileId || "")
+        pendingLoginProvider = id
+        var command = ""
+        if (profileLoginProviders[id] === true && profile.length > 0) {
+            // A bare login would write to the default folder, so another row's
+            // account could land in the first row.
+            command = shellQuote(ProviderLogic.commandCandidates(configuredCodexbarCommand)[0])
+                + " profiles login --provider " + shellQuote(id)
+                + " --id " + shellQuote(profile) + " --wait"
+        } else {
+            command = "konsole --hold -e"
+            for (var i = 0; i < argv.length; i++) {
+                command += " " + shellQuote(argv[i])
+            }
         }
         aiControlError = ""
         aiControlExecutable.connectedSources = []
@@ -2819,7 +2834,8 @@ PlasmoidItem {
                         Accessible.description: i18n("Open a terminal to sign in again with this provider")
                         onClicked: root.launchLoginCommand(
                             root.loginCommandForProvider(root.activeEntry.provider),
-                            root.activeEntry.provider
+                            root.activeEntry.provider,
+                            root.activeEntry.profileId
                         )
 
                         contentItem: PlasmaComponents.Label {

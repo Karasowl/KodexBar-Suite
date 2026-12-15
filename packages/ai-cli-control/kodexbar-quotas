@@ -1875,6 +1875,9 @@ def claude_cli_refresh(credentials_path: Path, config_dir: Path | None = None) -
     }
     if config_dir is not None:
         env["CLAUDE_CONFIG_DIR"] = str(Path(config_dir).expanduser())
+    else:
+        # The default row reads ~/.claude, so an inherited folder must not be renewed in its place.
+        env.pop("CLAUDE_CONFIG_DIR", None)
     try:
         subprocess.run(
             [executable, "-p", "/cost", "--no-session-persistence"],
@@ -6985,15 +6988,45 @@ def login_argv_for_profile(
     raise ValueError("Only Codex, Claude and Grok support guided sign-in right now.")
 
 
+# Environment a Claude sign-in must not inherit: another account's folder or token
+# would put the new sign-in in the wrong row, or stand in for it.
+CLAUDE_LOGIN_DROPPED_ENV = (
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+)
+
+
+def login_environment(
+    provider: str,
+    env_updates: dict[str, str],
+    base: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Environment for a profile sign-in, so it writes to that profile's folder only."""
+    env = dict(os.environ if base is None else base)
+    if provider.strip().lower() == "claude":
+        # The default Claude row always reads ~/.claude, whatever CLAUDE_CONFIG_DIR says.
+        for key in CLAUDE_LOGIN_DROPPED_ENV:
+            env.pop(key, None)
+    env.update(env_updates)
+    return env
+
+
 def open_login_terminal(
     provider: str,
     profile_id: str,
     home: Path | None = None,
+    *,
+    wait: bool = False,
 ) -> str:
-    """Open a visible terminal for native CLI login. Returns a short user message."""
+    """Open a visible terminal for native CLI login. Returns a short user message.
+
+    With wait, return only after the terminal closes, so the caller can refresh then.
+    """
     argv, env_updates, hint = login_argv_for_profile(provider, profile_id, home)
-    env = os.environ.copy()
-    env.update(env_updates)
+    env = login_environment(provider, env_updates)
     # Hold the window so the user can read success or errors after login.
     if IS_WINDOWS:
         # `start` resolves npm .cmd shims itself and keeps the console open.
@@ -7012,7 +7045,9 @@ def open_login_terminal(
         if not command_on_path(launcher[0]):
             continue
         try:
-            subprocess.Popen(launcher, env=env, **new_console_spawn_kwargs())
+            process = subprocess.Popen(launcher, env=env, **new_console_spawn_kwargs())
+            if wait:
+                process.wait()
             label = profile_id
             return f"Opened sign-in for {provider}/{label}. {hint}"
         except OSError as error:
@@ -7033,7 +7068,7 @@ def _parse_profiles_kv(arguments: list[str]) -> dict[str, str | bool]:
     index = 0
     while index < len(arguments):
         argument = arguments[index]
-        if argument in ("--json", "--json-only", "--login", "--delete-files"):
+        if argument in ("--json", "--json-only", "--login", "--delete-files", "--wait"):
             values[argument.lstrip("-")] = True
             # normalize names
             if argument == "--json-only":
@@ -7167,7 +7202,7 @@ def profiles_command(arguments: list[str]) -> int:
             print("kodexbar-quotas profiles login: --id is required", file=sys.stderr)
             return 2
         try:
-            print(open_login_terminal(provider, profile_id))
+            print(open_login_terminal(provider, profile_id, wait=options.get("wait") is True))
         except ValueError as error:
             print(str(error), file=sys.stderr)
             return 1

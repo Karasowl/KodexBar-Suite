@@ -2969,6 +2969,80 @@ class QuotasEngineTests(unittest.TestCase):
                 fallback.assert_not_called()
             self.assertEqual((home / ".grok" / "auth.json").read_bytes(), before)
 
+    def _claude_rows(self, second_folder: Path) -> list:
+        default = quotas.ProviderProfile(
+            provider="claude", profile_id="default", profile_label="First", enabled=True,
+            credential_source=quotas.CredentialSource(kind="default"),
+            provider_order=0, profile_order=0)
+        second = quotas.ProviderProfile(
+            provider="claude", profile_id="second", profile_label="Second", enabled=True,
+            credential_source=quotas.CredentialSource(kind="claude-config-dir", config_dir=second_folder),
+            provider_order=0, profile_order=1)
+        return [default, second]
+
+    def test_claude_row_sign_in_writes_only_to_that_rows_folder(self) -> None:
+        second_folder = Path("/accounts/claude-second")
+        inherited = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": "/accounts/home",
+            "CLAUDE_CONFIG_DIR": "/accounts/claude-third",
+            "CLAUDE_CODE_OAUTH_TOKEN": "inherited-token",
+            "CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH": "1",
+            "ANTHROPIC_API_KEY": "inherited-key",
+            "ANTHROPIC_AUTH_TOKEN": "inherited-auth",
+        }
+        with patch.dict(os.environ, inherited, clear=True), \
+             patch.object(quotas, "resolve_provider_profiles", return_value=self._claude_rows(second_folder)), \
+             patch.object(quotas, "command_on_path", return_value=True), \
+             patch.object(quotas, "IS_WINDOWS", False), \
+             patch.object(quotas.subprocess, "Popen") as launch:
+            quotas.open_login_terminal("claude", "second")
+            second_call = launch.call_args
+            quotas.open_login_terminal("claude", "default")
+            default_call = launch.call_args
+        self.assertEqual(second_call.args[0], ["konsole", "--hold", "-e", "claude", "auth", "login"])
+        self.assertEqual(second_call.kwargs["env"]["CLAUDE_CONFIG_DIR"], str(second_folder))
+        # The first row reads ~/.claude, so its sign-in must not follow an inherited folder.
+        self.assertNotIn("CLAUDE_CONFIG_DIR", default_call.kwargs["env"])
+        for call in (second_call, default_call):
+            env = call.kwargs["env"]
+            self.assertEqual(env["HOME"], "/accounts/home")
+            for key in ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH",
+                        "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
+                self.assertNotIn(key, env)
+        launch.return_value.wait.assert_not_called()
+
+    def test_login_environment_keeps_other_providers_folders(self) -> None:
+        env = quotas.login_environment("codex", {}, base={"CODEX_HOME": "/accounts/codex", "CLAUDE_CONFIG_DIR": "/x"})
+        self.assertEqual(env, {"CODEX_HOME": "/accounts/codex", "CLAUDE_CONFIG_DIR": "/x"})
+
+    def test_profiles_login_wait_returns_after_the_terminal_closes(self) -> None:
+        import contextlib
+        import io
+
+        with patch.object(quotas, "resolve_provider_profiles", return_value=self._claude_rows(Path("/accounts/c2"))), \
+             patch.object(quotas, "command_on_path", return_value=True), \
+             patch.object(quotas, "IS_WINDOWS", False), \
+             patch.object(quotas.subprocess, "Popen") as launch, \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(
+                quotas.profiles_command(["login", "--provider", "claude", "--id", "second", "--wait"]), 0)
+            launch.return_value.wait.assert_called_once_with()
+            launch.reset_mock()
+            self.assertEqual(quotas.profiles_command(["login", "--provider", "claude", "--id", "second"]), 0)
+            launch.return_value.wait.assert_not_called()
+        self.assertIn("Opened sign-in for claude/second", output.getvalue())
+
+    def test_claude_cli_refresh_for_the_first_row_ignores_an_inherited_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".claude" / ".credentials.json"
+            path.parent.mkdir()
+            with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/accounts/claude-third"}), \
+                 patch.object(quotas, "claude_cli_executable", return_value="/usr/bin/claude"), \
+                 patch.object(quotas.subprocess, "run") as run:
+                self.assertTrue(quotas.claude_cli_refresh(path))
+            self.assertNotIn("CLAUDE_CONFIG_DIR", run.call_args.kwargs["env"])
+
     def test_grok_managed_second_profile_preserves_default_and_does_not_login(self) -> None:
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"XDG_CONFIG_HOME": "", "APPDATA": directory}):
             home = Path(directory)
