@@ -1216,7 +1216,7 @@ QQC2.ApplicationWindow {
 
                                                 QQC2.Label {
                                                     Layout.fillWidth: true
-                                                    text: i18n("The tick shows how much of the quota window has passed. Usage ahead of it is above the window's average pace.")
+                                                    text: i18n("The tick shows how much of the quota window has passed. Usage ahead of it is above the window's average pace, so its bar and panel dot turn amber.")
                                                     color: preferences.th("#a6acbe")
                                                     font.pixelSize: preferences.fontSizeSecondary
                                                     wrapMode: Text.WordWrap

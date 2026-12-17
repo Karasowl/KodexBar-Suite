@@ -1020,6 +1020,47 @@ assert.deepEqual(
     "compact severity matches the 50 and 80 percent metric thresholds"
 )
 
+// Pace: a low reading past its elapsed-time marker is a warning; the 50/80
+// thresholds still win, and missing timing or "now" never adds a warning.
+const paceNow = Date.parse("2026-12-17T09:50:00Z")
+const codexWeekly = { resetsAt: "2026-12-24T00:09:00Z", windowMinutes: 10080 }
+assert.equal(context.aheadOfPace(9, codexWeekly, paceNow), true, "9% used with about 6% of the week gone")
+assert.equal(context.aheadOfPace(5, codexWeekly, paceNow), false)
+assert.equal(context.aheadOfPace(9, { resetsAt: codexWeekly.resetsAt }, paceNow), false, "no window length, no pace")
+assert.equal(context.aheadOfPace(null, codexWeekly, paceNow), false)
+assert.equal(context.pacedUsageStatus(9, codexWeekly, paceNow), "warning")
+assert.equal(context.pacedUsageStatus(5, codexWeekly, paceNow), "good")
+assert.equal(context.pacedUsageStatus(9, codexWeekly, undefined), "good")
+const claudeWeekly = { resetsAt: "2026-12-18T20:00:00Z", windowMinutes: 10080 }
+assert.equal(context.pacedUsageStatus(75, claudeWeekly, paceNow), "warning", "behind pace still warns at 50%+")
+assert.equal(context.pacedUsageStatus(85, codexWeekly, paceNow), "error", "ahead of pace never lowers an error")
+
+const pacedEntries = [
+    { provider: "codex", secondaryPercentLeft: 91, rows: [
+        { compactKey: "weekly", compactExtra: false, percentLeft: 91, ...codexWeekly }] },
+    { provider: "claude", compactPrimaryPercentLeft: 94, secondaryPercentLeft: 97, rows: [
+        { compactKey: "primary", compactExtra: false, percentLeft: 94,
+            resetsAt: "2026-12-17T12:59:00Z", windowMinutes: 300 },
+        { compactKey: "weekly", compactExtra: false, percentLeft: 97, ...claudeWeekly }] }
+]
+const pacedSettings = {
+    providerOrder: "codex,claude",
+    quotaSelection: "primary,weekly",
+    showProvider: true,
+    showUsed: true,
+    showCredits: false
+}
+assert.deepEqual(
+    plain(context.composeCompactBlocks(pacedEntries, { ...pacedSettings, now: paceNow })).blocks.map(block => block.status),
+    ["warning", "good"],
+    "the panel dot warns for a window ahead of pace"
+)
+assert.deepEqual(
+    plain(context.composeCompactBlocks(pacedEntries, pacedSettings)).blocks.map(block => block.status),
+    ["good", "good"],
+    "without a clock the compact status keeps the plain thresholds"
+)
+
 assert.equal(context.entryHasReportedUsage({ rows: [] }), false)
 assert.equal(
     context.entryHasReportedUsage({
@@ -1403,8 +1444,22 @@ assert.match(
 )
 assert.match(
     mainQml,
-    /root\.metricAccent\([\s\S]*modelData\.worstUsedPercent/,
-    "compact status dots use the same metric accent thresholds"
+    /root\.usageStatusColor\(modelData\.status\)/,
+    "compact status dots use the paced compact status"
+)
+assert.match(
+    mainQml,
+    /now: Date\.now\(\)/,
+    "the panel passes a clock so compact status can check pace"
+)
+assert.equal(
+    (mainQml.match(/root\.pacedMetricAccent\(modelData\)/g) || []).length, 2,
+    "popup bars and their percent labels use the paced accent"
+)
+assert.match(
+    mainQml,
+    /ProviderLogic\.aheadOfPace\(used, rowData, root\.markerNow\)[\s\S]{0,200}used >= 65 \|\| aheadOfPace \? root\.warningColor/,
+    "the popup quota rows turn amber when ahead of pace"
 )
 assert.match(mainQml, /function commandCandidatesForSeed\(\)/, "startup seeds every enabled provider through the command candidate chain")
 assert.match(mainQml, /activeFallbackCommand/, "the active candidate remembers its upstream fallback")

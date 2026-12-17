@@ -199,6 +199,7 @@ PlasmoidItem {
             showUsed: values.showUsed === undefined ? showUsedPercentInPanel : values.showUsed,
             showCredits: values.showCredits === undefined ? showCreditsInPanel : values.showCredits,
             maximumCharacters: 24,
+            now: Date.now(),
             noSelectionText: i18n("No selection"),
             noFieldsText: i18n("No compact fields")
         })
@@ -409,6 +410,29 @@ PlasmoidItem {
             return warningColor
         }
         return goodColor
+    }
+
+    // Same thresholds as metricAccent, plus warning when usage is past the
+    // elapsed-time marker of its window.
+    function pacedMetricAccent(row) {
+        if (!row || row.usageKnown === false) {
+            return metricAccent(null, false)
+        }
+        return usageStatusColor(ProviderLogic.pacedUsageStatus(
+            usedPercent(row.percentLeft), row, markerNow))
+    }
+
+    function usageStatusColor(status) {
+        if (status === "error") {
+            return errorColor
+        }
+        if (status === "warning") {
+            return warningColor
+        }
+        if (status === "good") {
+            return goodColor
+        }
+        return quietColor
     }
 
     function activeIsEmpty(entry) {
@@ -2444,9 +2468,12 @@ PlasmoidItem {
 
         required property var rowData
         readonly property real used: root.usedPercent(rowData.percentLeft) || 0
+        // Amber also when usage is past the elapsed-time marker of its window.
+        readonly property bool aheadOfPace: rowData.usageKnown !== false
+            && ProviderLogic.aheadOfPace(used, rowData, root.markerNow)
         readonly property color accent: used >= 80
             ? root.errorColor
-            : used >= 65 ? root.warningColor : root.th("#9475ed")
+            : used >= 65 || aheadOfPace ? root.warningColor : root.th("#9475ed")
         readonly property bool hasSegments: !!(rowData.segments && rowData.segments.length)
         readonly property var legendItems: rowData.segmentLegendItems || []
         readonly property string absoluteReset: root.formatResetDateTime(rowData.resetsAt)
@@ -3383,13 +3410,7 @@ PlasmoidItem {
                                 ? root.errorColor
                                 : modelData.cached
                                     ? root.quietColor
-                                : root.metricAccent(
-                                    modelData.worstUsedPercent === null
-                                        || modelData.worstUsedPercent === undefined
-                                        ? null
-                                        : 100 - modelData.worstUsedPercent,
-                                    modelData.worstUsedPercent !== null
-                                        && modelData.worstUsedPercent !== undefined)
+                                : root.usageStatusColor(modelData.status)
                         }
 
                         ThemedMark {
@@ -4492,7 +4513,7 @@ PlasmoidItem {
                                             width: parent.width * parent.used / 100
                                             height: parent.height
                                             radius: 3
-                                            color: root.metricAccent(modelData.percentLeft, modelData.usageKnown)
+                                            color: root.pacedMetricAccent(modelData)
                                         }
 
                                         ElapsedTimeMarker {
@@ -4558,7 +4579,7 @@ PlasmoidItem {
                                             modelData.usageKnown,
                                             !!(modelData.segments && modelData.segments.length),
                                             modelData.precisePercent === true)
-                                        color: root.metricAccent(modelData.percentLeft, modelData.usageKnown)
+                                        color: root.pacedMetricAccent(modelData)
                                         font.family: root.designFont
                                         font.pixelSize: 12
                                         font.weight: Font.DemiBold
@@ -5582,7 +5603,7 @@ PlasmoidItem {
     Timer {
         interval: 30000
         repeat: true
-        running: root.expanded && root.showElapsedTimeMarkers
+        running: root.expanded
         triggeredOnStart: true
         onTriggered: root.markerNow = Date.now()
     }
