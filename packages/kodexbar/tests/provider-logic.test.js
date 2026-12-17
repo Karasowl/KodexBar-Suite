@@ -375,6 +375,38 @@ assert.equal(resetOnlyRow.compactKey, "tertiary")
 assert.equal(resetOnlyRow.percentLeft, null)
 assert.equal(resetOnlyRow.usageKnown, false, "reset-only standard rows mark usage as unknown")
 assert.equal(resetOnlyRow.windowBadge, "T", "standard rows carry compact window badges")
+
+const markerEnd = Date.parse("2026-11-18T12:00:00Z")
+const sessionWindow = { resetsAt: "2026-11-18T12:00:00Z", windowMinutes: 300 }
+const weeklyWindow = { resetsAt: sessionWindow.resetsAt, windowMinutes: 10080 }
+assert.equal(context.elapsedFraction(sessionWindow, markerEnd - 150 * 60000), 0.5)
+assert.equal(context.elapsedFraction(weeklyWindow, markerEnd - 2520 * 60000), 0.75)
+assert.equal(context.elapsedFraction(sessionWindow, markerEnd - 300 * 60000), 0)
+assert.equal(context.elapsedFraction(sessionWindow, markerEnd), 1)
+assert.equal(context.elapsedFraction(sessionWindow, markerEnd + 1), -1, "expired windows hide the marker")
+assert.equal(context.elapsedFraction(sessionWindow, markerEnd - 300 * 60000 - 1), -1,
+    "future windows hide the marker")
+assert.equal(context.elapsedFraction(sessionWindow, NaN), -1)
+assert.equal(context.elapsedFraction(sessionWindow, Infinity), -1)
+assert.equal(context.elapsedFraction(null, markerEnd), -1)
+assert.equal(context.elapsedFraction({ windowMinutes: 300 }, markerEnd), -1)
+assert.equal(context.elapsedFraction({ resetsAt: "invalid", windowMinutes: 300 }, markerEnd), -1)
+for (const minutes of [undefined, null, 0, -1, NaN, Infinity, "300"]) {
+    assert.equal(context.elapsedFraction({ resetsAt: sessionWindow.resetsAt, windowMinutes: minutes }, markerEnd), -1)
+}
+const billingWindow = { startsAt: "2026-11-01T12:00:00Z", resetsAt: "2026-12-01T12:00:00Z" }
+assert.equal(context.elapsedFraction(billingWindow, Date.parse("2026-11-16T12:00:00Z")), 0.5,
+    "billing windows use explicit boundaries without assuming a month length")
+for (const startsAt of ["invalid", "2026-12-01T12:00:00Z", "2026-12-02T12:00:00Z"]) {
+    assert.equal(context.elapsedFraction({ ...billingWindow, startsAt }, markerEnd), -1)
+}
+const sessionRow = context.standardWindowRow("primary", "Session", 56, sessionWindow.resetsAt, "", sessionWindow)
+assert.equal(context.elapsedFraction(sessionRow, markerEnd - 150 * 60000), 0.5,
+    "normalization preserves session timing for rendering")
+const billingRow = context.standardWindowRow("weekly", "Billing", 56, billingWindow.resetsAt, "", billingWindow)
+assert.equal(context.elapsedFraction(billingRow, Date.parse("2026-11-16T12:00:00Z")), 0.5,
+    "normalization preserves billing boundaries for rendering")
+assert.equal(context.elapsedFraction(resetOnlyRow, markerEnd), -1, "a label alone cannot supply timing")
 assert.equal(context.quotaWindowBadge("flash", "Gemini 5-hour"), "5h")
 assert.equal(context.quotaWindowBadge("weekly-plan", "Weekly"), "W")
 assert.equal(context.quotaWindowBadge("weekly-limit", "Weekly rate limit"), "W")
@@ -988,6 +1020,47 @@ assert.deepEqual(
     "compact severity matches the 50 and 80 percent metric thresholds"
 )
 
+// Pace: a low reading past its elapsed-time marker is a warning; the 50/80
+// thresholds still win, and missing timing or "now" never adds a warning.
+const paceNow = Date.parse("2026-12-17T09:50:00Z")
+const codexWeekly = { resetsAt: "2026-12-24T00:09:00Z", windowMinutes: 10080 }
+assert.equal(context.aheadOfPace(9, codexWeekly, paceNow), true, "9% used with about 6% of the week gone")
+assert.equal(context.aheadOfPace(5, codexWeekly, paceNow), false)
+assert.equal(context.aheadOfPace(9, { resetsAt: codexWeekly.resetsAt }, paceNow), false, "no window length, no pace")
+assert.equal(context.aheadOfPace(null, codexWeekly, paceNow), false)
+assert.equal(context.pacedUsageStatus(9, codexWeekly, paceNow), "warning")
+assert.equal(context.pacedUsageStatus(5, codexWeekly, paceNow), "good")
+assert.equal(context.pacedUsageStatus(9, codexWeekly, undefined), "good")
+const claudeWeekly = { resetsAt: "2026-12-18T20:00:00Z", windowMinutes: 10080 }
+assert.equal(context.pacedUsageStatus(75, claudeWeekly, paceNow), "warning", "behind pace still warns at 50%+")
+assert.equal(context.pacedUsageStatus(85, codexWeekly, paceNow), "error", "ahead of pace never lowers an error")
+
+const pacedEntries = [
+    { provider: "codex", secondaryPercentLeft: 91, rows: [
+        { compactKey: "weekly", compactExtra: false, percentLeft: 91, ...codexWeekly }] },
+    { provider: "claude", compactPrimaryPercentLeft: 94, secondaryPercentLeft: 97, rows: [
+        { compactKey: "primary", compactExtra: false, percentLeft: 94,
+            resetsAt: "2026-12-17T12:59:00Z", windowMinutes: 300 },
+        { compactKey: "weekly", compactExtra: false, percentLeft: 97, ...claudeWeekly }] }
+]
+const pacedSettings = {
+    providerOrder: "codex,claude",
+    quotaSelection: "primary,weekly",
+    showProvider: true,
+    showUsed: true,
+    showCredits: false
+}
+assert.deepEqual(
+    plain(context.composeCompactBlocks(pacedEntries, { ...pacedSettings, now: paceNow })).blocks.map(block => block.status),
+    ["warning", "good"],
+    "the panel dot warns for a window ahead of pace"
+)
+assert.deepEqual(
+    plain(context.composeCompactBlocks(pacedEntries, pacedSettings)).blocks.map(block => block.status),
+    ["good", "good"],
+    "without a clock the compact status keeps the plain thresholds"
+)
+
 assert.equal(context.entryHasReportedUsage({ rows: [] }), false)
 assert.equal(
     context.entryHasReportedUsage({
@@ -1371,8 +1444,22 @@ assert.match(
 )
 assert.match(
     mainQml,
-    /root\.metricAccent\([\s\S]*modelData\.worstUsedPercent/,
-    "compact status dots use the same metric accent thresholds"
+    /root\.usageStatusColor\(modelData\.status\)/,
+    "compact status dots use the paced compact status"
+)
+assert.match(
+    mainQml,
+    /now: Date\.now\(\)/,
+    "the panel passes a clock so compact status can check pace"
+)
+assert.equal(
+    (mainQml.match(/root\.pacedMetricAccent\(modelData\)/g) || []).length, 2,
+    "popup bars and their percent labels use the paced accent"
+)
+assert.match(
+    mainQml,
+    /ProviderLogic\.aheadOfPace\(used, rowData, root\.markerNow\)[\s\S]{0,200}used >= 65 \|\| aheadOfPace \? root\.warningColor/,
+    "the popup quota rows turn amber when ahead of pace"
 )
 assert.match(mainQml, /function commandCandidatesForSeed\(\)/, "startup seeds every enabled provider through the command candidate chain")
 assert.match(mainQml, /activeFallbackCommand/, "the active candidate remembers its upstream fallback")

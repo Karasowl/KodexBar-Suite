@@ -763,6 +763,57 @@ function standardWindowVisible(percentLeft, resetsAt) {
     return Boolean(resetsAt)
 }
 
+// Only real window timing can locate a marker. Labels such as "Session" or
+// "Weekly" are presentation hints and must not invent a duration.
+function elapsedFraction(window, now) {
+    if (!window || typeof now !== "number" || !isFinite(now)) {
+        return -1
+    }
+    var end = Date.parse(window.resetsAt)
+    if (!isFinite(end)) {
+        return -1
+    }
+    var start
+    if (window.startsAt) {
+        start = Date.parse(window.startsAt)
+    } else {
+        var minutes = window.windowMinutes
+        if (typeof minutes !== "number" || !isFinite(minutes) || minutes <= 0) {
+            return -1
+        }
+        start = end - minutes * 60000
+    }
+    if (!isFinite(start) || start >= end || now < start || now > end) {
+        return -1
+    }
+    return (now - start) / (end - start)
+}
+
+// Usage past the elapsed-time marker runs out before the reset at the current
+// pace, however low the number still is. Unknown timing is never ahead.
+function aheadOfPace(usedPercent, window, now) {
+    if (usedPercent === null || usedPercent === undefined || isNaN(usedPercent)) {
+        return false
+    }
+    var fraction = elapsedFraction(window, now)
+    return fraction >= 0 && Number(usedPercent) > fraction * 100
+}
+
+// The 50/80 percent thresholds decide first; a window that would otherwise
+// be good turns to warning when it is ahead of pace.
+function pacedUsageStatus(usedPercent, window, now) {
+    var status = compactUsageStatus(usedPercent)
+    if (status === "good" && aheadOfPace(usedPercent, window, now)) {
+        return "warning"
+    }
+    return status
+}
+
+function usageStatusRank(status) {
+    var ranks = { "neutral": 0, "good": 1, "warning": 2, "error": 3 }
+    return ranks[status] || 0
+}
+
 function standardWindowRow(quotaKey, title, percentLeft, resetsAt, detail, window) {
     if (!standardWindowVisible(percentLeft, resetsAt)) {
         return null
@@ -772,6 +823,8 @@ function standardWindowRow(quotaKey, title, percentLeft, resetsAt, detail, windo
         title: title,
         percentLeft: usageKnown ? Number(percentLeft) : null,
         resetsAt: resetsAt || null,
+        startsAt: window ? window.startsAt : undefined,
+        windowMinutes: window ? window.windowMinutes : undefined,
         detail: detail || "",
         usageKnown: usageKnown,
         compactKey: compactQuotaKey(quotaKey),
@@ -1244,6 +1297,8 @@ function composeCompactBlocks(entries, options) {
         }
         var worstUsedPercent = null
         var worstPart = ""
+        var worstStatus = "neutral"
+        var entryRows = entry && Array.isArray(entry.rows) ? entry.rows : []
         if (settings.showUsed !== false) {
             var standard = [
                 { key: "primary", title: "Primary", percentLeft: entry.compactPrimaryPercentLeft,
@@ -1267,6 +1322,18 @@ function composeCompactBlocks(entries, options) {
                     block.push(standardPart)
                     quotaParts.push(standardPart)
                     var standardUsed = compactUsedPercent(standardWindow.percentLeft)
+                    var standardTiming = null
+                    for (var timingIndex = 0; timingIndex < entryRows.length; timingIndex++) {
+                        if (entryRows[timingIndex] && entryRows[timingIndex].compactExtra !== true
+                                && entryRows[timingIndex].compactKey === standardWindow.key) {
+                            standardTiming = entryRows[timingIndex]
+                            break
+                        }
+                    }
+                    var standardStatus = pacedUsageStatus(standardUsed, standardTiming, settings.now)
+                    if (usageStatusRank(standardStatus) > usageStatusRank(worstStatus)) {
+                        worstStatus = standardStatus
+                    }
                     if (standardUsed !== null
                             && (worstUsedPercent === null || standardUsed > worstUsedPercent)) {
                         worstUsedPercent = standardUsed
@@ -1302,6 +1369,10 @@ function composeCompactBlocks(entries, options) {
                     block.push(extraPart)
                     quotaParts.push(extraPart)
                     var extraUsed = compactUsedPercent(row.percentLeft)
+                    var extraStatus = pacedUsageStatus(extraUsed, row, settings.now)
+                    if (usageStatusRank(extraStatus) > usageStatusRank(worstStatus)) {
+                        worstStatus = extraStatus
+                    }
                     if (extraUsed !== null
                             && (worstUsedPercent === null || extraUsed > worstUsedPercent)) {
                         worstUsedPercent = extraUsed
@@ -1338,7 +1409,7 @@ function composeCompactBlocks(entries, options) {
                 cached: entry.isCached === true && !hasQuotaPercent,
                 status: entry.isCached === true && !hasQuotaPercent
                     ? "neutral"
-                    : compactUsageStatus(worstUsedPercent),
+                    : worstStatus,
                 worstUsedPercent: worstUsedPercent,
                 quotaText: quotaText,
                 fullText: blockText,
