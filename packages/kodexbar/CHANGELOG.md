@@ -4,6 +4,10 @@ All notable fork-specific changes are documented here.
 
 ## Unreleased
 
+### Added
+
+- A tick on each quota bar marks how much of the window has passed, refreshed every 30 seconds while the popup is open. Toggle **Mark elapsed time on quota bars** in Preferences under Popup.
+
 ## 0.12.19, 2026-10-27
 
 ### Added
