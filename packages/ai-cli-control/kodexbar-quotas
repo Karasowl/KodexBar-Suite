@@ -7720,6 +7720,9 @@ def login_argv_for_profile(
     env_updates: dict[str, str] = {}
     if normalized == "codex":
         if profile.credential_source.kind == "codex-auth" and profile.credential_source.auth_file:
+            if profile.credential_source.auth_file.name != "auth.json":
+                raise ValueError("Codex sign-in writes auth.json. Add a managed Codex account for guided sign-in "
+                                 "without replacing another credential file.")
             env_updates["CODEX_HOME"] = str(profile.credential_source.auth_file.parent)
         elif profile.profile_id == "default":
             pass
@@ -7798,8 +7801,10 @@ def open_login_terminal(
             ["cmd", "/c", "start", "", *argv],
         ]
     else:
+        # The row's folder travels in the environment. A Konsole that runs as a single process gives a
+        # new window the environment of the one already open, so the sign-in needs its own process.
         launchers = [
-            ["konsole", "--hold", "-e", *argv],
+            ["konsole", "--separate", "--hold", "-e", *argv],
             ["xdg-terminal-exec", "--", *argv],
             ["gnome-terminal", "--", *argv],
             ["xterm", "-hold", "-e", *argv],

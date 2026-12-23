@@ -3366,7 +3366,9 @@ class QuotasEngineTests(unittest.TestCase):
             second_call = launch.call_args
             quotas.open_login_terminal("claude", "default")
             default_call = launch.call_args
-        self.assertEqual(second_call.args[0], ["konsole", "--hold", "-e", "claude", "auth", "login"])
+        # Without --separate, a Konsole that runs as a single process gives the new window the
+        # environment of the one already open, and the session lands in that window's folder.
+        self.assertEqual(second_call.args[0], ["konsole", "--separate", "--hold", "-e", "claude", "auth", "login"])
         self.assertEqual(second_call.kwargs["env"]["CLAUDE_CONFIG_DIR"], str(second_folder))
         # The first row reads ~/.claude, so its sign-in must not follow an inherited folder.
         self.assertNotIn("CLAUDE_CONFIG_DIR", default_call.kwargs["env"])
@@ -3454,6 +3456,27 @@ class QuotasEngineTests(unittest.TestCase):
                 self.assertTrue(token)
             self.assertEqual(primary.read_bytes(), before)
             self.assertEqual(secondary.read_bytes(), before)
+
+    def test_codex_guided_login_never_targets_another_auth_filename(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+
+            def codex_row(name: str) -> quotas.ProviderProfile:
+                return quotas.ProviderProfile(
+                    provider="codex", profile_id="second", profile_label="Second", enabled=True,
+                    credential_source=quotas.CredentialSource(kind="codex-auth", auth_file=home / ".codex" / name),
+                    provider_order=0, profile_order=1)
+
+            with patch.object(quotas, "command_on_path", return_value=True), \
+                 patch.object(quotas.subprocess, "Popen") as launch:
+                with patch.object(quotas, "resolve_provider_profiles", return_value=[codex_row("auth-work.json")]):
+                    with self.assertRaisesRegex(ValueError, "writes auth.json"):
+                        quotas.open_login_terminal("codex", "second", home)
+                    launch.assert_not_called()
+                with patch.object(quotas, "resolve_provider_profiles", return_value=[codex_row("auth.json")]):
+                    argv, env, _ = quotas.login_argv_for_profile("codex", "second", home)
+        self.assertEqual(argv, ["codex", "login"])
+        self.assertEqual(env, {"CODEX_HOME": str(home / ".codex")})
 
     def test_grok_missing_key_is_auth_relogin(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
