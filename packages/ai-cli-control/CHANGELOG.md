@@ -6,6 +6,7 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- When Anthropic rate limits the Claude usage endpoint, the engine waits as long as its `Retry-After` header asks, up to six hours, instead of asking again every five minutes while the account is still limited. The message now says when the next check runs and no longer asks for a Refresh that could not skip the wait.
 - "Sign in again" in the popup signs that row in to its own folder. Before, it always signed in to the default Claude folder, so pressing it on a second Claude row put that account in the first row and left the second row signed out. Codex and Grok rows get their own folder the same way.
 
 ## 0.12.19, 2026-10-27

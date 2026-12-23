@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import importlib.machinery
 import importlib.util
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -433,10 +434,71 @@ class QuotasEngineTests(unittest.TestCase):
         ):
             entry = quotas.fetch_claude()
         self.assertEqual(entry["error"]["kind"], "provider")
-        self.assertIn("rate limited", entry["error"]["message"])
+        self.assertIn("rate limiting", entry["error"]["message"])
+        self.assertNotIn("Refresh", entry["error"]["message"])
         self.assertEqual(entry["error"]["category"], "rate_limit")
         self.assertFalse(entry["error"]["retryable"])
         self.assertEqual(entry["engine"], "kodexbar")
+
+    def test_claude_429_waits_as_long_as_retry_after_asks(self) -> None:
+        cases = (
+            ("1036", 1036),
+            ("30", quotas.CLAUDE_USAGE_POLL_COOLDOWN_SECONDS),
+            ("999999", quotas.CLAUDE_USAGE_RETRY_AFTER_MAX_SECONDS),
+            ("soon", quotas.CLAUDE_USAGE_POLL_COOLDOWN_SECONDS),
+            (None, quotas.CLAUDE_USAGE_POLL_COOLDOWN_SECONDS),
+        )
+        for retry_after, expected_wait in cases:
+            def fake_get(url, headers, *, response_headers=None, value=retry_after):
+                if response_headers is not None and value is not None:
+                    response_headers["retry-after"] = value
+                return 429, b'{"error":{"type":"rate_limit_error"}}'
+
+            with self.subTest(retry_after=retry_after), tempfile.TemporaryDirectory() as directory, patch.object(
+                quotas, "claude_access_token", return_value="token"
+            ), patch.object(quotas, "refresh_claude_credentials", return_value=None), patch.object(
+                quotas, "http_get", side_effect=fake_get
+            ) as http:
+                home = Path(directory)
+                before = time.time()
+                first = quotas.fetch_claude(home)
+                until = float(quotas.claude_usage_poll_path(home).read_text(encoding="utf-8"))
+                self.assertGreaterEqual(until, before + expected_wait)
+                self.assertLessEqual(until, time.time() + expected_wait + 1)
+                clock = datetime.fromtimestamp(until).strftime("%H:%M")
+                self.assertIn(f"at {clock}", first["error"]["message"])
+                second = quotas.fetch_claude(home)
+                self.assertEqual(second["error"]["category"], "rate_limit")
+                self.assertIn(f"at {clock}", second["error"]["message"])
+                self.assertEqual(http.call_count, 1)
+
+    def test_retry_after_reads_seconds_and_http_dates(self) -> None:
+        now = datetime(2026, 11, 26, 21, 40, 36, tzinfo=timezone.utc).timestamp()
+        self.assertEqual(quotas.retry_after_seconds({"Retry-After": "1036"}, now), 1036)
+        self.assertEqual(quotas.retry_after_seconds({"retry-after": " 60 "}, now), 60)
+        self.assertEqual(
+            quotas.retry_after_seconds({"Retry-After": "Thu, 26 Nov 2026 21:57:52 GMT"}, now),
+            1036,
+        )
+        self.assertEqual(
+            quotas.retry_after_seconds({"Retry-After": "Thu, 26 Nov 2026 21:00:00 GMT"}, now),
+            0,
+        )
+        for value in ("", "soon", "-5", "1.5", "²"):
+            with self.subTest(value=value):
+                self.assertIsNone(quotas.retry_after_seconds({"Retry-After": value}, now))
+        self.assertIsNone(quotas.retry_after_seconds({}, now))
+
+    def test_claude_usage_cooldown_ignores_an_unreadable_wait(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            path = quotas.claude_usage_poll_path(home)
+            path.parent.mkdir(parents=True)
+            for value in ("inf", "nan", "garbage", str(int(time.time()) - 5)):
+                with self.subTest(value=value):
+                    path.write_text(value, encoding="utf-8")
+                    self.assertIsNone(quotas.claude_usage_poll_until(home))
+                    self.assertFalse(quotas.claude_usage_poll_cooling(home))
 
     def test_claude_usage_cooldown_without_saved_usage_stops_polling(self) -> None:
         for statuses in ((429,), (401, 429)):
@@ -649,7 +711,7 @@ class QuotasEngineTests(unittest.TestCase):
             payload = (FIXTURES / "claude-oauth-usage.json").read_bytes()
             calls = []
 
-            def fake_get(url, headers):
+            def fake_get(url, headers, **_kwargs):
                 calls.append(headers["Authorization"])
                 return (401, b"{}") if len(calls) == 1 else (200, payload)
 
@@ -679,7 +741,7 @@ class QuotasEngineTests(unittest.TestCase):
                 )
                 return 400, {}, b"{}"
 
-            def fake_get(url, headers):
+            def fake_get(url, headers, **_kwargs):
                 calls.append(headers["Authorization"])
                 return (401, b"{}") if len(calls) == 1 else (200, payload)
 
@@ -1911,7 +1973,7 @@ class QuotasEngineTests(unittest.TestCase):
             self.assertEqual(len(entries), 1)
             self.assertEqual(entries[0]["provider"], "claude")
             self.assertEqual(entries[0]["engine"], "kodexbar")
-            self.assertIn("rate limited", entries[0]["error"]["message"])
+            self.assertIn("rate limiting", entries[0]["error"]["message"])
 
             claude_only = subprocess.run(
                 [os.sys.executable, str(ENGINE), "usage", "--format", "json", "--json-only", "--provider", "claude"],
@@ -1922,7 +1984,7 @@ class QuotasEngineTests(unittest.TestCase):
             )
             claude_entries = json.loads(claude_only.stdout)
             self.assertEqual(claude_entries[0]["provider"], "claude")
-            self.assertIn("rate limited", claude_entries[0]["error"]["message"])
+            self.assertIn("rate limiting", claude_entries[0]["error"]["message"])
 
             grok = subprocess.run(
                 [os.sys.executable, str(ENGINE), "usage", "--format", "json", "--json-only", "--provider", "grok"],
