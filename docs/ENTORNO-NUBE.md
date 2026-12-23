@@ -52,7 +52,8 @@ bash scripts/widget-preview.sh
 ```
 
 Abre el widget de verdad en Plasma 6, dentro de un contenedor, y deja las fotos en `tmp/widget-preview/`. La primera vez
-tarda más de un minuto, porque arma el contenedor. Después, unos 10 segundos.
+tarda entre dos y tres minutos, porque arma el contenedor. Claude corta un comando a los dos minutos si no se le pide
+otro límite, así que esa vez córrelo con 10 minutos. Después tarda unos 15 segundos.
 
 - Cada `X,Y` es un clic en ese punto y una foto más. `bash scripts/widget-preview.sh 313,226 497,226` abre la pestaña
   Skills y después las preferencias.
@@ -84,6 +85,9 @@ runuser -u nobody -- env PACMAN=true {BUILDDIR,PKGDEST,SRCDEST,SRCPKGDEST,LOGDES
 python3 -m http.server 8000 -d site
 google-chrome --headless --no-sandbox --screenshot=/tmp/site.png --window-size=1280,900 http://127.0.0.1:8000/
 ```
+
+En esa foto salen rotas las insignias de GitHub, porque la red de la nube no permite `img.shields.io`. No es un fallo de
+la página.
 
 ## Abrir un PR
 
