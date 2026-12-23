@@ -84,6 +84,23 @@ CLAUDE_USAGE_RETRY_AFTER_MAX_SECONDS = 6 * 60 * 60
 # a model, so it is asked first, at most once per this interval.
 CLAUDE_CLI_REFRESH_INTERVAL_SECONDS = 10 * 60
 CLAUDE_CLI_REFRESH_TIMEOUT_SECONDS = 30
+# The usage endpoint answers 403 with this code when Anthropic blocks OAuth
+# sign-in for the whole organization.
+CLAUDE_OAUTH_NOT_ALLOWED_CODE = "oauth_not_allowed_for_organization"
+# Claude Desktop keeps its own plan usage history, which still updates while
+# the OAuth usage endpoint is rate limited or refused for the same account.
+CLAUDE_DESKTOP_SOURCE = "claude-desktop"
+CLAUDE_DESKTOP_USAGE_FILE = "plan-usage-history.json"
+CLAUDE_DESKTOP_USAGE_VERSION = 2
+CLAUDE_DESKTOP_USAGE_MAX_BYTES = 8 * 1024 * 1024
+# Desktop records a sample every 15 minutes while it is open. One hour allows a
+# few missed samples (sleep, restart) and keeps the weekly figure close to the
+# real one. An older sample means Desktop is closed, so it is not shown.
+CLAUDE_DESKTOP_SAMPLE_MAX_AGE_SECONDS = 60 * 60
+CLAUDE_DESKTOP_SAMPLE_CLOCK_SKEW_SECONDS = 5 * 60
+# Direct-read failures that Desktop data may stand in for. Sign-in, network and
+# parse failures keep their own handling.
+CLAUDE_DESKTOP_FALLBACK_CATEGORIES = frozenset({"rate_limit", "entitlement"})
 CODEX_DEFAULT_BASE = "https://chatgpt.com/backend-api"
 CODEX_USAGE_PATH_WHAM = "/wham/usage"
 CODEX_USAGE_PATH_ALT = "/api/codex/usage"
@@ -2148,7 +2165,157 @@ def claude_rate_limit_or_header_cache(home: Path | None, message: str, *, config
     return provider_error("claude", "claude", message, "rate_limit", False)
 
 
+def claude_forbidden_message(body: bytes) -> str:
+    """Explain a 403 from the usage endpoint. Only known vendor codes are named."""
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        payload = None
+    error = payload.get("error") if isinstance(payload, dict) else None
+    details = error.get("details") if isinstance(error, dict) else None
+    code = details.get("error_code") if isinstance(details, dict) else None
+    if code == CLAUDE_OAUTH_NOT_ALLOWED_CODE:
+        return (
+            "Anthropic does not allow OAuth sign-in for this Claude organization right now "
+            f"(HTTP 403, {CLAUDE_OAUTH_NOT_ALLOWED_CODE})"
+        )
+    return "Claude OAuth denied access to usage data (HTTP 403)"
+
+
+def claude_account_organization(home: Path | None = None, *, config_dir: Path | None = None) -> str | None:
+    """Organization of the account Claude Code is signed in to, from its .claude.json."""
+    if config_dir is not None:
+        path = Path(config_dir).expanduser() / ".claude.json"
+    else:
+        path = claude_user_config_path(home)
+    try:
+        config = read_json(path)
+    except (OSError, ValueError, RecursionError):
+        return None
+    account = config.get("oauthAccount") if isinstance(config, dict) else None
+    organization = account.get("organizationUuid") if isinstance(account, dict) else None
+    if not isinstance(organization, str) or not organization.strip():
+        return None
+    return organization
+
+
+def claude_desktop_data_directories(home: Path | None = None) -> list[Path]:
+    """Claude Desktop data folders, one per Desktop profile, such as ~/.config/Claude.
+
+    The location on Windows is not verified on a real machine yet, so the
+    Desktop fallback stays off there.
+    """
+    if IS_WINDOWS:
+        return []
+    try:
+        return [path for path in sorted(user_config_directory(home).glob("Claude*")) if path.is_dir()]
+    except OSError:
+        return []
+
+
+def _claude_desktop_percent(value: Any) -> int | float | None:
+    # The range test also rejects NaN, infinity and huge integers.
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 100:
+        return None
+    return value
+
+
+def claude_desktop_samples(path: Path, organization: str) -> list[tuple[float, int | float, int | float | None]]:
+    """Valid samples of one organization as (epoch seconds, weekly %, five-hour % or None)."""
+    try:
+        if path.stat().st_size > CLAUDE_DESKTOP_USAGE_MAX_BYTES:
+            return []
+        history = json.loads(path.read_bytes().decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return []
+    if not isinstance(history, dict) or history.get("version") != CLAUDE_DESKTOP_USAGE_VERSION:
+        return []
+    samples = history.get("samples")
+    if not isinstance(samples, list):
+        return []
+    found: list[tuple[float, int | float, int | float | None]] = []
+    for sample in samples:
+        # The organization must match exactly, so one account never shows another one's usage.
+        if not isinstance(sample, dict) or sample.get("org") != organization:
+            continue
+        stamp = sample.get("t")
+        if isinstance(stamp, bool) or not isinstance(stamp, (int, float)) or not 0 < stamp < 1e14:
+            continue
+        usage = sample.get("u")
+        if not isinstance(usage, dict):
+            continue
+        weekly = _claude_desktop_percent(usage.get("sd"))
+        if weekly is None:
+            continue
+        found.append((float(stamp) / 1000.0, weekly, _claude_desktop_percent(usage.get("fh"))))
+    return found
+
+
+def read_claude_desktop_usage(
+    home: Path | None = None,
+    *,
+    config_dir: Path | None = None,
+) -> tuple[float, int | float, int | float | None] | None:
+    """Newest recent Claude Desktop sample of the organization this Claude Code account belongs to."""
+    organization = claude_account_organization(home, config_dir=config_dir)
+    if organization is None:
+        return None
+    moment = time.time()
+    newest: tuple[float, int | float, int | float | None] | None = None
+    for directory in claude_desktop_data_directories(home):
+        for sample in claude_desktop_samples(directory / CLAUDE_DESKTOP_USAGE_FILE, organization):
+            age = moment - sample[0]
+            if age > CLAUDE_DESKTOP_SAMPLE_MAX_AGE_SECONDS or age < -CLAUDE_DESKTOP_SAMPLE_CLOCK_SKEW_SECONDS:
+                continue
+            if newest is None or sample[0] > newest[0]:
+                newest = sample
+    return newest
+
+
+def claude_desktop_usage_entry(
+    home: Path | None,
+    reason: dict[str, Any],
+    *,
+    config_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    """Usage entry from Claude Desktop's history, keeping why the direct read failed."""
+    sample = read_claude_desktop_usage(home, config_dir=config_dir)
+    if sample is None:
+        return None
+    sampled_at, weekly, five_hour = sample
+    # Desktop does not record reset times, so the windows carry none.
+    usage: dict[str, Any] = {
+        "identity": {"providerID": "claude"},
+        "primary": {"usedPercent": five_hour, "windowMinutes": 300} if five_hour is not None else None,
+        "secondary": {"usedPercent": weekly, "windowMinutes": 10080},
+        "tertiary": None,
+        "updatedAt": unix_seconds_to_iso(min(sampled_at, time.time())),
+    }
+    return {
+        "provider": "claude",
+        "source": CLAUDE_DESKTOP_SOURCE,
+        "usage": usage,
+        "fallback": {"source": CLAUDE_DESKTOP_SOURCE, "reason": dict(reason)},
+        "engine": "kodexbar",
+    }
+
+
 def fetch_claude(
+    home: Path | None = None,
+    *,
+    config_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Read Claude usage, falling back to Claude Desktop's history when no reading is available."""
+    entry = fetch_claude_oauth(home, config_dir=config_dir)
+    error = entry.get("error") if isinstance(entry, dict) else None
+    if isinstance(error, dict) and error.get("category") in CLAUDE_DESKTOP_FALLBACK_CATEGORIES:
+        desktop = claude_desktop_usage_entry(home, error, config_dir=config_dir)
+        if desktop is not None:
+            return desktop
+    return entry
+
+
+def fetch_claude_oauth(
     home: Path | None = None,
     *,
     config_dir: Path | None = None,
@@ -2235,7 +2402,7 @@ def fetch_claude(
             config_dir=config_dir,
         )
     if status == 403:
-        return provider_error("claude", "claude", "Claude OAuth denied access to usage data (HTTP 403)", "entitlement")
+        return provider_error("claude", "claude", claude_forbidden_message(body), "entitlement")
     if status != 200:
         retryable = status in (408, 425) or status >= 500
         category = "timeout" if status == 408 else ("network" if retryable else "permanent")

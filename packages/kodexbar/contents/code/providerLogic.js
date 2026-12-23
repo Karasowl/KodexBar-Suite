@@ -89,6 +89,27 @@ function normalizeCodexResetCredits(value) {
     }
 }
 
+// kodexbar-quotas marks a reading it took from another local app instead of
+// the provider, for example Claude Desktop's saved history, with
+// "fallback": {source, reason}. The reason is the error that stopped the
+// direct reading. Null means the entry is a direct reading.
+function usageFallback(entry) {
+    var fallback = entry && entry.fallback
+    if (!fallback || typeof fallback !== "object") {
+        return null
+    }
+    var source = providerId(fallback.source)
+    if (source.length === 0) {
+        return null
+    }
+    var reason = fallback.reason && typeof fallback.reason === "object" ? fallback.reason : {}
+    return {
+        source: source,
+        reasonMessage: typeof reason.message === "string" ? reason.message.trim() : "",
+        reasonCategory: providerId(reason.category)
+    }
+}
+
 function providerAccountKey(entry) {
     var provider = providerId(entry && entry.provider)
     // Prefer stable local profileId from kodexbar-quotas multi-account profiles.

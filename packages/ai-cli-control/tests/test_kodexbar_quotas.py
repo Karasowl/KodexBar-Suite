@@ -532,6 +532,304 @@ class QuotasEngineTests(unittest.TestCase):
             self.assertFalse(entry["error"]["retryable"])
             self.assertIn(f"HTTP {status}", entry["error"]["message"])
 
+    # --- Claude Desktop fallback: synthetic HOME, mocked HTTP, invented organizations ---
+
+    DESKTOP_ORG = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"
+    OTHER_ORG = "f0e1d2c3-b4a5-4968-8776-5a4b3c2d1e0f"
+    FORBIDDEN_ORG_BODY = json.dumps({
+        "type": "error",
+        "error": {
+            "type": "permission_error",
+            "message": "OAuth authentication is currently not allowed for this organization.",
+            "details": {"error_visibility": "user_facing", "error_code": "oauth_not_allowed_for_organization"},
+        },
+        "request_id": "req_synthetic",
+    }).encode("utf-8")
+
+    @staticmethod
+    def _write_claude_account(directory: Path, account: dict | None) -> None:
+        """Write the .claude.json that Claude Code keeps for one sign-in."""
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / ".claude.json"
+        if account is None:
+            path.unlink(missing_ok=True)
+            return
+        path.write_text(json.dumps({"oauthAccount": account}), encoding="utf-8")
+
+    @staticmethod
+    def _write_desktop_history(home: Path, folder: str, samples: list, version: object = 2) -> Path:
+        path = home / ".config" / folder / "plan-usage-history.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"version": version, "samples": samples}), encoding="utf-8")
+        return path
+
+    @staticmethod
+    def _desktop_sample(organization: str, minutes_ago: float, weekly: object, five_hour: object = None) -> dict:
+        usage = {"sd": weekly}
+        if five_hour is not None:
+            usage["fh"] = five_hour
+        return {"t": int((time.time() - minutes_ago * 60) * 1000), "org": organization, "u": usage}
+
+    @staticmethod
+    def _fetch_claude_answering(status: int, body: bytes = b"{}") -> dict:
+        with patch.object(quotas, "claude_access_token", return_value="token"), patch.object(
+            quotas, "refresh_claude_credentials", return_value=None
+        ), patch.object(quotas, "http_get", return_value=(status, body)):
+            return quotas.fetch_claude()
+
+    def test_rate_limited_claude_account_shows_claude_desktop_usage(self) -> None:
+        home = quotas.home_directory()
+        self._write_claude_account(home, {"organizationUuid": self.DESKTOP_ORG})
+        newest = self._desktop_sample(self.DESKTOP_ORG, 10, 23)
+        self._write_desktop_history(home, "Claude", [
+            self._desktop_sample(self.DESKTOP_ORG, 40, 21, 50),
+            newest,
+            self._desktop_sample(self.OTHER_ORG, 1, 88, 99),
+        ])
+
+        def fake_get(url, headers, *, response_headers=None):
+            if response_headers is not None:
+                response_headers["retry-after"] = "1036"
+            return 429, b'{"error":{"type":"rate_limit_error"}}'
+
+        with patch.object(quotas, "claude_access_token", return_value="token"), patch.object(
+            quotas, "refresh_claude_credentials", return_value=None
+        ), patch.object(quotas, "http_get", side_effect=fake_get) as http:
+            first = quotas.fetch_claude()
+            second = quotas.fetch_claude()
+        # The Retry-After wait still holds the endpoint while Desktop data is shown.
+        self.assertEqual(http.call_count, 1)
+        until = float(quotas.claude_usage_poll_path(home).read_text(encoding="utf-8"))
+        self.assertGreaterEqual(until, time.time() + 1000)
+        for entry in (first, second):
+            self.assertNotIn("error", entry)
+            self.assertEqual(entry["provider"], "claude")
+            self.assertEqual(entry["source"], "claude-desktop")
+            self.assertEqual(entry["engine"], "kodexbar")
+            self.assertEqual(entry["usage"]["secondary"], {"usedPercent": 23, "windowMinutes": 10080})
+            # Only the newest sample counts, and it carries no five-hour figure.
+            self.assertIsNone(entry["usage"]["primary"])
+            self.assertIsNone(entry["usage"]["tertiary"])
+            self.assertEqual(entry["usage"]["updatedAt"], quotas.unix_seconds_to_iso(newest["t"] / 1000))
+            self.assertEqual(entry["fallback"]["source"], "claude-desktop")
+            reason = entry["fallback"]["reason"]
+            self.assertEqual(reason["category"], "rate_limit")
+            self.assertFalse(reason["retryable"])
+            self.assertIn("rate limiting", reason["message"])
+            self.assertIn(datetime.fromtimestamp(until).strftime("%H:%M"), reason["message"])
+        # Desktop data never becomes a saved OAuth reading.
+        self.assertFalse(quotas.claude_saved_usage_path(home).exists())
+
+    def test_forbidden_claude_organization_shows_its_own_desktop_usage(self) -> None:
+        home = quotas.home_directory()
+        work = home / ".claude-work"
+        self._write_claude_account(home, {"organizationUuid": self.OTHER_ORG})
+        self._write_claude_account(work, {"organizationUuid": self.DESKTOP_ORG})
+        self._write_desktop_history(home, "Claude", [self._desktop_sample(self.OTHER_ORG, 2, 67, 5)])
+        self._write_desktop_history(home, "Claude-work", [self._desktop_sample(self.DESKTOP_ORG, 20, 62, 30)])
+        profile = quotas.ProviderProfile(
+            "claude", "work", "Work",
+            quotas.CredentialSource(kind="claude-config-dir", config_dir=work),
+            0, 1,
+        )
+        with patch.object(quotas, "claude_access_token", return_value="token"), patch.object(
+            quotas, "refresh_claude_credentials", return_value=None
+        ), patch.object(quotas, "http_get", return_value=(403, self.FORBIDDEN_ORG_BODY)), patch.object(
+            quotas, "upstream_entries", side_effect=AssertionError("ambient account queried")
+        ):
+            entry = quotas.fetch_provider("claude", None, home, profile=profile)[0]
+        self.assertEqual(entry["profileId"], "work")
+        self.assertEqual(entry["profileLabel"], "Work")
+        self.assertEqual(entry["source"], "claude-desktop")
+        self.assertEqual(entry["usage"]["primary"], {"usedPercent": 30, "windowMinutes": 300})
+        self.assertEqual(entry["usage"]["secondary"], {"usedPercent": 62, "windowMinutes": 10080})
+        reason = entry["fallback"]["reason"]
+        self.assertEqual(reason["category"], "entitlement")
+        self.assertFalse(reason["retryable"])
+        self.assertIn("HTTP 403", reason["message"])
+        self.assertIn("oauth_not_allowed_for_organization", reason["message"])
+
+    def test_claude_403_names_an_organization_that_refuses_oauth(self) -> None:
+        entry = self._fetch_claude_answering(403, self.FORBIDDEN_ORG_BODY)
+        self.assertEqual(entry["error"]["category"], "entitlement")
+        self.assertIn("does not allow OAuth sign-in", entry["error"]["message"])
+        self.assertIn("HTTP 403, oauth_not_allowed_for_organization", entry["error"]["message"])
+        self.assertNotIn("fallback", entry)
+        for body in (b"{}", b"not json", b"\xff\xfe", b"[1]", b'{"error":{"details":{"error_code":"other_code"}}}'):
+            with self.subTest(body=body):
+                entry = self._fetch_claude_answering(403, body)
+                self.assertEqual(entry["error"]["message"], "Claude OAuth denied access to usage data (HTTP 403)")
+
+    def test_claude_desktop_usage_never_mixes_accounts(self) -> None:
+        home = quotas.home_directory()
+        self._write_desktop_history(home, "Claude", [
+            self._desktop_sample(self.OTHER_ORG, 1, 88, 99),
+            self._desktop_sample(self.DESKTOP_ORG.upper(), 1, 77),
+            self._desktop_sample(" " + self.DESKTOP_ORG, 1, 66),
+        ])
+        # A folder outside Claude Desktop's naming is never read.
+        self._write_desktop_history(home, "Other", [self._desktop_sample(self.DESKTOP_ORG, 1, 55)])
+        accounts = (
+            None,
+            {},
+            {"organizationUuid": ""},
+            {"organizationUuid": "   "},
+            {"organizationUuid": 7},
+            {"organizationUuid": self.DESKTOP_ORG},
+        )
+        poll = quotas.claude_usage_poll_path(home)
+        for account in accounts:
+            with self.subTest(account=account):
+                self._write_claude_account(home, account)
+                for status, category in ((429, "rate_limit"), (403, "entitlement")):
+                    poll.unlink(missing_ok=True)
+                    entry = self._fetch_claude_answering(status)
+                    self.assertEqual(entry["error"]["category"], category)
+                    self.assertNotIn("fallback", entry)
+
+    def test_claude_desktop_usage_needs_a_recent_valid_sample(self) -> None:
+        home = quotas.home_directory()
+        self._write_claude_account(home, {"organizationUuid": self.DESKTOP_ORG})
+        org = self.DESKTOP_ORG
+        now_ms = int(time.time() * 1000)
+        rejected = {
+            "older than an hour": ([self._desktop_sample(org, 61, 10)], 2),
+            "unknown version": ([self._desktop_sample(org, 5, 10)], 3),
+            "version as text": ([self._desktop_sample(org, 5, 10)], "2"),
+            "weekly missing": ([{"t": now_ms, "org": org, "u": {"fh": 10}}], 2),
+            "weekly as text": ([self._desktop_sample(org, 5, "10")], 2),
+            "weekly as a boolean": ([self._desktop_sample(org, 5, True)], 2),
+            "weekly above 100": ([self._desktop_sample(org, 5, 101)], 2),
+            "weekly below 0": ([self._desktop_sample(org, 5, -1)], 2),
+            "weekly huge integer": ([self._desktop_sample(org, 5, 10 ** 400)], 2),
+            "time as a boolean": ([{"t": True, "org": org, "u": {"sd": 10}}], 2),
+            "time as text": ([{"t": str(now_ms), "org": org, "u": {"sd": 10}}], 2),
+            "time huge integer": ([{"t": 10 ** 400, "org": org, "u": {"sd": 10}}], 2),
+            "far in the future": ([self._desktop_sample(org, -10, 10)], 2),
+            "usage not an object": ([{"t": now_ms, "org": org, "u": [10]}], 2),
+            "sample not an object": (["sample"], 2),
+        }
+        for name, (samples, version) in rejected.items():
+            with self.subTest(name):
+                self._write_desktop_history(home, "Claude", samples, version=version)
+                self.assertIsNone(quotas.read_claude_desktop_usage(home))
+        path = home / ".config" / "Claude" / "plan-usage-history.json"
+        for text in ("{not json", "[]", '{"version": 2, "samples": {}}', '{"version": 2}'):
+            with self.subTest(text=text):
+                path.write_text(text, encoding="utf-8")
+                self.assertIsNone(quotas.read_claude_desktop_usage(home))
+        path.write_bytes(b"\xff\xfe")
+        self.assertIsNone(quotas.read_claude_desktop_usage(home))
+        self._write_desktop_history(home, "Claude", [self._desktop_sample(org, 5, 10)])
+        with patch.object(quotas, "CLAUDE_DESKTOP_USAGE_MAX_BYTES", 10):
+            self.assertIsNone(quotas.read_claude_desktop_usage(home))
+
+        # A damaged five-hour figure is dropped and the weekly one is kept.
+        self._write_desktop_history(home, "Claude", [self._desktop_sample(org, 5, 10, "50")])
+        sample = quotas.read_claude_desktop_usage(home)
+        self.assertEqual(sample[1:], (10, None))
+        # The newest valid sample wins across Desktop folders. A small clock skew is tolerated.
+        self._write_desktop_history(home, "Claude", [
+            self._desktop_sample(org, 30, 31, 41),
+            self._desktop_sample(org, 2, "bad"),
+        ])
+        skewed = self._desktop_sample(org, -2, 33, 43)
+        self._write_desktop_history(home, "Claude-second", [self._desktop_sample(org, 50, 32), skewed])
+        self.assertEqual(quotas.read_claude_desktop_usage(home), (skewed["t"] / 1000, 33, 43))
+        entry = self._fetch_claude_answering(429)
+        self.assertEqual(entry["usage"]["primary"]["usedPercent"], 43)
+        # The reported time never lies in the future.
+        self.assertLessEqual(datetime.fromisoformat(entry["usage"]["updatedAt"].replace("Z", "+00:00")).timestamp(), time.time())
+
+    def test_claude_desktop_fallback_stays_off_on_windows(self) -> None:
+        home = quotas.home_directory()
+        self._write_claude_account(home, {"organizationUuid": self.DESKTOP_ORG})
+        self._write_desktop_history(home, "Claude", [self._desktop_sample(self.DESKTOP_ORG, 5, 40)])
+        self.assertIsNotNone(quotas.read_claude_desktop_usage(home))
+        # Even with Desktop data where %APPDATA% points, Windows keeps the fallback off.
+        with patch.object(quotas, "IS_WINDOWS", True), patch.dict(os.environ, {"APPDATA": str(home / ".config")}):
+            self.assertEqual(quotas.claude_desktop_data_directories(home), [])
+            self.assertIsNone(quotas.read_claude_desktop_usage(home))
+            entry = self._fetch_claude_answering(429)
+        self.assertEqual(entry["error"]["category"], "rate_limit")
+        self.assertNotIn("fallback", entry)
+
+    def test_claude_desktop_does_not_replace_readings_or_other_failures(self) -> None:
+        home = quotas.home_directory()
+        self._write_claude_account(home, {"organizationUuid": self.DESKTOP_ORG})
+        self._write_desktop_history(home, "Claude", [self._desktop_sample(self.DESKTOP_ORG, 5, 40, 20)])
+        poll = quotas.claude_usage_poll_path(home)
+        saved = quotas.claude_saved_usage_path(home)
+
+        def reset() -> None:
+            poll.unlink(missing_ok=True)
+            saved.unlink(missing_ok=True)
+
+        payload = (FIXTURES / "claude-oauth-usage.json").read_bytes()
+        entry = self._fetch_claude_answering(200, payload)
+        self.assertEqual(entry["source"], "claude")
+        self.assertNotIn("fallback", entry)
+
+        # A reading saved earlier still answers a rate limit before Desktop does.
+        reset()
+        saved.parent.mkdir(parents=True, exist_ok=True)
+        saved.write_text(json.dumps({
+            "fetchedAtMs": int((time.time() - 2 * 3600) * 1000),
+            "utilization": {"five_hour": {"utilization": 12}},
+        }), encoding="utf-8")
+        entry = self._fetch_claude_answering(429)
+        self.assertEqual(entry["source"], "claude")
+        self.assertEqual(entry["usage"]["primary"]["usedPercent"], 12)
+        self.assertNotIn("fallback", entry)
+
+        # A sign-in problem keeps its own message, so the user knows to sign in again.
+        reset()
+        entry = self._fetch_claude_answering(401)
+        self.assertEqual(entry["error"]["category"], "authentication")
+        self.assertNotIn("fallback", entry)
+
+        # Network failures keep the existing retry and companion handling.
+        reset()
+        with patch.object(quotas, "claude_access_token", return_value="token"), patch.object(
+            quotas, "refresh_claude_credentials", return_value=None
+        ), patch.object(quotas, "http_get", side_effect=quotas.FetchFallback("offline", "network", True)):
+            with self.assertRaises(quotas.FetchFallback) as failure:
+                quotas.fetch_claude()
+        self.assertEqual(failure.exception.category, "network")
+
+    def test_engine_command_shows_claude_desktop_usage_when_rate_limited(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            env = self._synthetic_env(Path(directory), with_claude_credentials=True)
+            env["KODEXBAR_QUOTAS_FIXTURE_429"] = "1"
+            for key in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
+                env.pop(key, None)
+            home = Path(env["HOME"])
+            config = home / ".config/codexbar/config.json"
+            config.parent.mkdir(parents=True)
+            config.write_text(json.dumps({"providers": [{"id": "claude", "enabled": True}]}), encoding="utf-8")
+            self._write_claude_account(home, {"organizationUuid": self.DESKTOP_ORG})
+            sample = self._desktop_sample(self.DESKTOP_ORG, 3, 23, 41)
+            self._write_desktop_history(home, "Claude", [sample])
+            result = subprocess.run(
+                [os.sys.executable, str(ENGINE), "usage", "--format", "json", "--json-only", "--provider", "claude"],
+                env=env,
+                text=True,
+                capture_output=True,
+                check=True,
+                timeout=60,
+            )
+        entries = json.loads(result.stdout)
+        self.assertEqual(len(entries), 1)
+        entry = entries[0]
+        self.assertEqual(entry["source"], "claude-desktop")
+        self.assertEqual(entry["profileId"], "default")
+        self.assertEqual(entry["usage"]["primary"]["usedPercent"], 41)
+        self.assertEqual(entry["usage"]["secondary"]["usedPercent"], 23)
+        self.assertEqual(entry["usage"]["updatedAt"], quotas.unix_seconds_to_iso(sample["t"] / 1000))
+        self.assertEqual(entry["fallback"]["reason"]["category"], "rate_limit")
+        self.assertNotIn("synthetic-token", result.stdout)
+        self.assertNotIn("synthetic-token", result.stderr)
+
     def test_transient_claude_failures_keep_exact_retry_metadata(self) -> None:
         cases = (
             (quotas.FetchFallback("socket offline", "network", True), "network"),
