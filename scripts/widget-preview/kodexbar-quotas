@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Sample quotas for scripts/widget-preview.sh, because a cloud machine has no signed-in accounts.
+
+Edit USAGE and COST to see another case in the widget. Any other command goes to the real engine.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+import os
+import sys
+
+
+ENGINE = "/repo/packages/ai-cli-control/kodexbar-quotas"
+
+
+def moment(**ahead: int) -> str:
+    return (datetime.now(timezone.utc) + timedelta(**ahead)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def window(used: float, span: int, **ahead: int) -> dict[str, object]:
+    return {"usedPercent": used, "windowMinutes": span, "resetsAt": moment(**ahead)}
+
+
+USAGE = [
+    {
+        "provider": "codex",
+        "source": "oauth",
+        "usage": {
+            "primary": window(12, 300, hours=3, minutes=20),
+            "secondary": window(52, 10080, days=4, hours=6),
+            "identity": {"accountEmail": "person@example.com", "loginMethod": "Plus"},
+            "updatedAt": moment(),
+        },
+        "credits": {"remaining": 25.5},
+    },
+    {
+        "provider": "claude",
+        "source": "oauth",
+        "usage": {
+            "primary": window(64, 300, hours=1, minutes=45),
+            "secondary": window(81, 10080, days=2, hours=9),
+            "identity": {"accountEmail": "team@example.com", "loginMethod": "Max"},
+            "updatedAt": moment(),
+        },
+    },
+    {
+        "provider": "grok",
+        "source": "local",
+        "usage": {
+            "secondary": {
+                **window(40, 10080, days=5),
+                "segments": [{"title": "Grok Build", "points": 25}, {"title": "API", "points": 15}],
+            },
+            "identity": {"accountEmail": "tests@example.com", "loginMethod": "SuperGrok"},
+            "updatedAt": moment(),
+        },
+    },
+]
+
+COST = [
+    {
+        "provider": provider,
+        "source": "local",
+        "currencyCode": "USD",
+        "historyDays": 30,
+        "sessionCostUSD": session_cost,
+        "sessionTokens": session_tokens,
+        "last30DaysCostUSD": month_cost,
+        "last30DaysTokens": month_tokens,
+        "updatedAt": moment(),
+    }
+    for provider, session_cost, session_tokens, month_cost, month_tokens in (
+        ("codex", 1.25, 420_000, 38.4, 12_600_000),
+        ("claude", 2.1, 610_000, 57.9, 18_200_000),
+    )
+]
+
+
+def main() -> int:
+    command, options = sys.argv[1:2], sys.argv[2:]
+    if command == ["usage"]:
+        wanted = options[options.index("--provider") + 1] if "--provider" in options else "all"
+        print(json.dumps([entry for entry in USAGE if wanted in ("all", entry["provider"])]))
+    elif command == ["cost"]:
+        print(json.dumps(COST))
+    else:
+        os.execv(ENGINE, [ENGINE, *sys.argv[1:]])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,10 @@
+{
+  "KPackageStructure": "Plasma/Applet",
+  "KPlugin": {
+    "Id": "org.kodexbar.preview.panel",
+    "License": "MIT",
+    "Name": "KodexBar preview panel"
+  },
+  "X-Plasma-API-Minimum-Version": "6.0",
+  "X-Plasma-ContainmentType": "Desktop"
+}
