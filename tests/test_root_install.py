@@ -46,6 +46,8 @@ class RootInstallerTests(unittest.TestCase):
         self.temp = Path(self.temporary.name)
         self.home = self.temp / "home"
         self.home.mkdir()
+        self.runtime = self.temp / "runtime"
+        self.runtime.mkdir()
         self.bindir = self.temp / "bin"
         self.bindir.mkdir()
         for name in ISOLATED_TOOLS:
@@ -65,6 +67,9 @@ class RootInstallerTests(unittest.TestCase):
                 "LANG": locale,
                 "LC_ALL": locale,
                 "XDG_STATE_HOME": str(self.home / ".local/state"),
+                # The installer finds the desktop session here and restarts its panel. Leaving it
+                # unset is not enough, because the installer then falls back to /run/user.
+                "XDG_RUNTIME_DIR": str(self.runtime),
             }
         )
         return env
@@ -157,6 +162,7 @@ class RootInstallerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertIn("Plasma widget and data engine", result.stdout)
         self.assertNotIn("kpackagetool6 was not found", result.stdout)
+        self.assertNotIn("Plasma reload", result.stdout + result.stderr)
         self.assert_engine_installed()
         marker = (self.home / ".local/state/kodexbar-suite/install-marker").read_text(encoding="utf-8")
         self.assertIn("plasma=1\n", marker)
