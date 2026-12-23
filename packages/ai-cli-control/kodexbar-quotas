@@ -8,10 +8,12 @@ import json
 import math
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 import re
+import shlex
 import shutil
+import signal
 import sqlite3
 import struct
 import subprocess
@@ -20,6 +22,7 @@ import tempfile
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlparse
@@ -72,11 +75,32 @@ CLAUDE_REFRESH_COOLDOWN_SECONDS = 3 * 60 * 60
 CLAUDE_LOCAL_USAGE_FRESH_SECONDS = 5 * 60
 CLAUDE_LOCAL_USAGE_KEEP_SECONDS = 6 * 60 * 60
 CLAUDE_USAGE_POLL_COOLDOWN_SECONDS = 5 * 60
+# A 429 from the usage endpoint says how long to wait in Retry-After. Asking
+# again sooner keeps the account limited, so the wait follows that header. The
+# bound only guards against a nonsense value.
+CLAUDE_USAGE_RETRY_AFTER_MAX_SECONDS = 6 * 60 * 60
 # Anthropic answers 429 to third-party refreshes for hours, while Claude Code's
 # own refresh works. `claude -p /cost` renews the stored token without running
 # a model, so it is asked first, at most once per this interval.
 CLAUDE_CLI_REFRESH_INTERVAL_SECONDS = 10 * 60
 CLAUDE_CLI_REFRESH_TIMEOUT_SECONDS = 30
+# The usage endpoint answers 403 with this code when Anthropic blocks OAuth
+# sign-in for the whole organization.
+CLAUDE_OAUTH_NOT_ALLOWED_CODE = "oauth_not_allowed_for_organization"
+# Claude Desktop keeps its own plan usage history, which still updates while
+# the OAuth usage endpoint is rate limited or refused for the same account.
+CLAUDE_DESKTOP_SOURCE = "claude-desktop"
+CLAUDE_DESKTOP_USAGE_FILE = "plan-usage-history.json"
+CLAUDE_DESKTOP_USAGE_VERSION = 2
+CLAUDE_DESKTOP_USAGE_MAX_BYTES = 8 * 1024 * 1024
+# Desktop records a sample every 15 minutes while it is open. One hour allows a
+# few missed samples (sleep, restart) and keeps the weekly figure close to the
+# real one. An older sample means Desktop is closed, so it is not shown.
+CLAUDE_DESKTOP_SAMPLE_MAX_AGE_SECONDS = 60 * 60
+CLAUDE_DESKTOP_SAMPLE_CLOCK_SKEW_SECONDS = 5 * 60
+# Direct-read failures that Desktop data may stand in for. Sign-in, network and
+# parse failures keep their own handling.
+CLAUDE_DESKTOP_FALLBACK_CATEGORIES = frozenset({"rate_limit", "entitlement"})
 CODEX_DEFAULT_BASE = "https://chatgpt.com/backend-api"
 CODEX_USAGE_PATH_WHAM = "/wham/usage"
 CODEX_USAGE_PATH_ALT = "/api/codex/usage"
@@ -1597,12 +1621,20 @@ def http_request(
         raise FetchFallback(HTTP_REQUEST_FAILED, "network", True)
 
 
-def http_get(url: str, headers: dict[str, str]) -> tuple[int, bytes]:
-    """Claude-compat wrapper around http_request (keeps legacy tests and fixture)."""
+def http_get(
+    url: str,
+    headers: dict[str, str],
+    *,
+    response_headers: dict[str, str] | None = None,
+) -> tuple[int, bytes]:
+    """Claude-compat wrapper around http_request (keeps legacy tests and fixture).
+
+    Pass ``response_headers`` to receive the reply headers, such as Retry-After.
+    """
     if os.environ.get("KODEXBAR_QUOTAS_FIXTURE_429") == "1":
         return 429, b"{}"
     try:
-        status, _resp_headers, body = http_request("GET", url, headers, None, TIMEOUT_SECONDS)
+        status, resp_headers, body = http_request("GET", url, headers, None, TIMEOUT_SECONDS)
     except FetchFallback as error:
         # Preserve Claude-specific wording expected by existing tests and users.
         raise FetchFallback(
@@ -1610,7 +1642,28 @@ def http_get(url: str, headers: dict[str, str]) -> tuple[int, bytes]:
             error.category,
             error.retryable,
         ) from error
+    if response_headers is not None:
+        response_headers.update(resp_headers)
     return status, body
+
+
+def retry_after_seconds(headers: dict[str, str], now: float | None = None) -> float | None:
+    """Seconds a 429 asked us to wait, from Retry-After as seconds or as an HTTP date."""
+    value = next((v for k, v in headers.items() if k.lower() == "retry-after"), None)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if re.fullmatch(r"[0-9]+", text):
+        return float(int(text))
+    try:
+        when = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0.0, when.timestamp() - (time.time() if now is None else now))
 
 
 def iso_now() -> str:
@@ -1875,18 +1928,24 @@ def claude_cli_refresh(credentials_path: Path, config_dir: Path | None = None) -
     }
     if config_dir is not None:
         env["CLAUDE_CONFIG_DIR"] = str(Path(config_dir).expanduser())
+    else:
+        # The default row reads ~/.claude, so an inherited folder must not be renewed in its place.
+        env.pop("CLAUDE_CONFIG_DIR", None)
+    # This refresh runs in the background too, so it must not start a browser sign-in.
+    guard = nullcontext((env, None)) if IS_WINDOWS else browser_guard(env)
     try:
-        subprocess.run(
-            [executable, "-p", "/cost", "--no-session-persistence"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            cwd=tempfile.gettempdir(),
-            env=env,
-            timeout=CLAUDE_CLI_REFRESH_TIMEOUT_SECONDS,
-            check=False,
-            **low_priority_spawn_kwargs(),
-        )
+        with guard as (child_env, _marker):
+            subprocess.run(
+                [executable, "-p", "/cost", "--no-session-persistence"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                cwd=tempfile.gettempdir(),
+                env=child_env,
+                timeout=CLAUDE_CLI_REFRESH_TIMEOUT_SECONDS,
+                check=False,
+                **low_priority_spawn_kwargs(),
+            )
     except (OSError, subprocess.SubprocessError):
         return False
     return True
@@ -2053,21 +2112,50 @@ def claude_usage_from_header_cache(home: Path | None, *, allow_stale: bool, conf
     return map_claude_usage(util, updated_at=updated_at)
 
 
-def claude_usage_poll_cooling(home: Path | None = None, *, config_dir: Path | None = None) -> bool:
+def claude_usage_poll_until(home: Path | None = None, *, config_dir: Path | None = None) -> float | None:
+    """When the usage endpoint may be asked again, or None if it may be asked now."""
     try:
         until = float(claude_usage_poll_path(home, config_dir=config_dir).read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
-        return False
-    return time.time() < until
+        return None
+    if not math.isfinite(until) or time.time() >= until:
+        return None
+    return until
 
 
-def note_claude_usage_poll(home: Path | None = None, *, config_dir: Path | None = None) -> None:
+def claude_usage_poll_cooling(home: Path | None = None, *, config_dir: Path | None = None) -> bool:
+    return claude_usage_poll_until(home, config_dir=config_dir) is not None
+
+
+def note_claude_usage_poll(
+    home: Path | None = None,
+    *,
+    config_dir: Path | None = None,
+    wait_seconds: float | None = None,
+) -> float:
+    """Hold the usage endpoint for the normal interval, or longer when Anthropic asked."""
+    wait = float(CLAUDE_USAGE_POLL_COOLDOWN_SECONDS)
+    if wait_seconds is not None and math.isfinite(wait_seconds):
+        wait = min(max(wait, wait_seconds), float(CLAUDE_USAGE_RETRY_AFTER_MAX_SECONDS))
+    until = float(math.ceil(time.time() + wait))
     path = claude_usage_poll_path(home, config_dir=config_dir)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(str(int(time.time() + CLAUDE_USAGE_POLL_COOLDOWN_SECONDS)), encoding="utf-8")
+        path.write_text(str(int(until)), encoding="utf-8")
     except OSError:
         pass
+    return until
+
+
+def claude_usage_rate_limit_message(until: float | None) -> str:
+    """Tell the user that KodexBar retries by itself and when. Refresh cannot skip the wait."""
+    if until is None:
+        return "Anthropic is rate limiting usage checks for this account. KodexBar will check again on its own in a few minutes."
+    try:
+        clock = datetime.fromtimestamp(until).strftime("%H:%M")
+    except (OverflowError, OSError, ValueError):
+        return "Anthropic is rate limiting usage checks for this account. KodexBar will check again on its own in a few minutes."
+    return f"Anthropic is rate limiting usage checks for this account. KodexBar will check again on its own at {clock}."
 
 
 def claude_rate_limit_or_header_cache(home: Path | None, message: str, *, config_dir: Path | None = None) -> dict[str, Any]:
@@ -2077,7 +2165,157 @@ def claude_rate_limit_or_header_cache(home: Path | None, message: str, *, config
     return provider_error("claude", "claude", message, "rate_limit", False)
 
 
+def claude_forbidden_message(body: bytes) -> str:
+    """Explain a 403 from the usage endpoint. Only known vendor codes are named."""
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        payload = None
+    error = payload.get("error") if isinstance(payload, dict) else None
+    details = error.get("details") if isinstance(error, dict) else None
+    code = details.get("error_code") if isinstance(details, dict) else None
+    if code == CLAUDE_OAUTH_NOT_ALLOWED_CODE:
+        return (
+            "Anthropic does not allow OAuth sign-in for this Claude organization right now "
+            f"(HTTP 403, {CLAUDE_OAUTH_NOT_ALLOWED_CODE})"
+        )
+    return "Claude OAuth denied access to usage data (HTTP 403)"
+
+
+def claude_account_organization(home: Path | None = None, *, config_dir: Path | None = None) -> str | None:
+    """Organization of the account Claude Code is signed in to, from its .claude.json."""
+    if config_dir is not None:
+        path = Path(config_dir).expanduser() / ".claude.json"
+    else:
+        path = claude_user_config_path(home)
+    try:
+        config = read_json(path)
+    except (OSError, ValueError, RecursionError):
+        return None
+    account = config.get("oauthAccount") if isinstance(config, dict) else None
+    organization = account.get("organizationUuid") if isinstance(account, dict) else None
+    if not isinstance(organization, str) or not organization.strip():
+        return None
+    return organization
+
+
+def claude_desktop_data_directories(home: Path | None = None) -> list[Path]:
+    """Claude Desktop data folders, one per Desktop profile, such as ~/.config/Claude.
+
+    The location on Windows is not verified on a real machine yet, so the
+    Desktop fallback stays off there.
+    """
+    if IS_WINDOWS:
+        return []
+    try:
+        return [path for path in sorted(user_config_directory(home).glob("Claude*")) if path.is_dir()]
+    except OSError:
+        return []
+
+
+def _claude_desktop_percent(value: Any) -> int | float | None:
+    # The range test also rejects NaN, infinity and huge integers.
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 100:
+        return None
+    return value
+
+
+def claude_desktop_samples(path: Path, organization: str) -> list[tuple[float, int | float, int | float | None]]:
+    """Valid samples of one organization as (epoch seconds, weekly %, five-hour % or None)."""
+    try:
+        if path.stat().st_size > CLAUDE_DESKTOP_USAGE_MAX_BYTES:
+            return []
+        history = json.loads(path.read_bytes().decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return []
+    if not isinstance(history, dict) or history.get("version") != CLAUDE_DESKTOP_USAGE_VERSION:
+        return []
+    samples = history.get("samples")
+    if not isinstance(samples, list):
+        return []
+    found: list[tuple[float, int | float, int | float | None]] = []
+    for sample in samples:
+        # The organization must match exactly, so one account never shows another one's usage.
+        if not isinstance(sample, dict) or sample.get("org") != organization:
+            continue
+        stamp = sample.get("t")
+        if isinstance(stamp, bool) or not isinstance(stamp, (int, float)) or not 0 < stamp < 1e14:
+            continue
+        usage = sample.get("u")
+        if not isinstance(usage, dict):
+            continue
+        weekly = _claude_desktop_percent(usage.get("sd"))
+        if weekly is None:
+            continue
+        found.append((float(stamp) / 1000.0, weekly, _claude_desktop_percent(usage.get("fh"))))
+    return found
+
+
+def read_claude_desktop_usage(
+    home: Path | None = None,
+    *,
+    config_dir: Path | None = None,
+) -> tuple[float, int | float, int | float | None] | None:
+    """Newest recent Claude Desktop sample of the organization this Claude Code account belongs to."""
+    organization = claude_account_organization(home, config_dir=config_dir)
+    if organization is None:
+        return None
+    moment = time.time()
+    newest: tuple[float, int | float, int | float | None] | None = None
+    for directory in claude_desktop_data_directories(home):
+        for sample in claude_desktop_samples(directory / CLAUDE_DESKTOP_USAGE_FILE, organization):
+            age = moment - sample[0]
+            if age > CLAUDE_DESKTOP_SAMPLE_MAX_AGE_SECONDS or age < -CLAUDE_DESKTOP_SAMPLE_CLOCK_SKEW_SECONDS:
+                continue
+            if newest is None or sample[0] > newest[0]:
+                newest = sample
+    return newest
+
+
+def claude_desktop_usage_entry(
+    home: Path | None,
+    reason: dict[str, Any],
+    *,
+    config_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    """Usage entry from Claude Desktop's history, keeping why the direct read failed."""
+    sample = read_claude_desktop_usage(home, config_dir=config_dir)
+    if sample is None:
+        return None
+    sampled_at, weekly, five_hour = sample
+    # Desktop does not record reset times, so the windows carry none.
+    usage: dict[str, Any] = {
+        "identity": {"providerID": "claude"},
+        "primary": {"usedPercent": five_hour, "windowMinutes": 300} if five_hour is not None else None,
+        "secondary": {"usedPercent": weekly, "windowMinutes": 10080},
+        "tertiary": None,
+        "updatedAt": unix_seconds_to_iso(min(sampled_at, time.time())),
+    }
+    return {
+        "provider": "claude",
+        "source": CLAUDE_DESKTOP_SOURCE,
+        "usage": usage,
+        "fallback": {"source": CLAUDE_DESKTOP_SOURCE, "reason": dict(reason)},
+        "engine": "kodexbar",
+    }
+
+
 def fetch_claude(
+    home: Path | None = None,
+    *,
+    config_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Read Claude usage, falling back to Claude Desktop's history when no reading is available."""
+    entry = fetch_claude_oauth(home, config_dir=config_dir)
+    error = entry.get("error") if isinstance(entry, dict) else None
+    if isinstance(error, dict) and error.get("category") in CLAUDE_DESKTOP_FALLBACK_CATEGORIES:
+        desktop = claude_desktop_usage_entry(home, error, config_dir=config_dir)
+        if desktop is not None:
+            return desktop
+    return entry
+
+
+def fetch_claude_oauth(
     home: Path | None = None,
     *,
     config_dir: Path | None = None,
@@ -2088,10 +2326,11 @@ def fetch_claude(
     fresh = claude_usage_from_header_cache(home, allow_stale=False, config_dir=config_dir)
     if fresh is not None:
         return fresh
-    if claude_usage_poll_cooling(home, config_dir=config_dir):
+    cooling_until = claude_usage_poll_until(home, config_dir=config_dir)
+    if cooling_until is not None:
         return claude_rate_limit_or_header_cache(
             home,
-            "Claude OAuth usage endpoint is rate limited by Anthropic right now. Wait a few minutes, then click Refresh.",
+            claude_usage_rate_limit_message(cooling_until),
             config_dir=config_dir,
         )
     try:
@@ -2130,7 +2369,8 @@ def fetch_claude(
         "anthropic-beta": "oauth-2025-04-20",
         "User-Agent": "claude-code/2.1.0",
     }
-    status, body = http_get(CLAUDE_USAGE_URL, headers)
+    reply_headers: dict[str, str] = {}
+    status, body = http_get(CLAUDE_USAGE_URL, headers, response_headers=reply_headers)
     if status == 401:
         try:
             retried = refresh_claude_credentials(
@@ -2144,20 +2384,25 @@ def fetch_claude(
             retried = None
         if retried is not None and retried != token:
             headers["Authorization"] = f"Bearer {retried}"
-            status, body = http_get(CLAUDE_USAGE_URL, headers)
+            reply_headers.clear()
+            status, body = http_get(CLAUDE_USAGE_URL, headers, response_headers=reply_headers)
             if status != 401:
                 token = retried
         if status == 401:
             return provider_error("claude", "claude", "Claude OAuth rejected the current credentials (HTTP 401) (run: claude)", "authentication")
     if status == 429:
-        note_claude_usage_poll(home, config_dir=config_dir)
+        until = note_claude_usage_poll(
+            home,
+            config_dir=config_dir,
+            wait_seconds=retry_after_seconds(reply_headers),
+        )
         return claude_rate_limit_or_header_cache(
             home,
-            "Claude OAuth usage endpoint is rate limited by Anthropic right now. Wait a few minutes, then click Refresh.",
+            claude_usage_rate_limit_message(until),
             config_dir=config_dir,
         )
     if status == 403:
-        return provider_error("claude", "claude", "Claude OAuth denied access to usage data (HTTP 403)", "entitlement")
+        return provider_error("claude", "claude", claude_forbidden_message(body), "entitlement")
     if status != 200:
         retryable = status in (408, 425) or status >= 500
         category = "timeout" if status == 408 else ("network" if retryable else "permanent")
@@ -6070,6 +6315,265 @@ def cost_json_response() -> int:
         release_cost_lock(lock)
 
 
+# Background quota reads must never open a browser. A provider CLI that cannot
+# renew its session silently starts an interactive browser sign-in instead. agy
+# does this when the internet is down, and because the widget polls every
+# minute, one outage on 2026-11-26 left a Google sign-in tab per minute. Every
+# upstream read therefore points each browser opener at a stub that only
+# records the attempt, and the read is stopped and reported as a sign-in error.
+BROWSER_GUARD_POLL_SECONDS = 0.2
+# A child may open a page and still finish its read, so it gets this long first.
+BROWSER_GUARD_GRACE_SECONDS = 3.0
+PROCESS_TREE_STOP_SECONDS = 2.0
+BROWSER_OPENER_COMMANDS = ("xdg-open", "x-www-browser", "www-browser", "sensible-browser")
+# xdg-open prefers a desktop launcher named by these hints over BROWSER, and
+# with a display it also launches the default https handler directly.
+BROWSER_GUARD_CLEARED_VARIABLES = (
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "WAYLAND_SOCKET",
+    "KDE_FULL_SESSION",
+    "KDE_SESSION_VERSION",
+    "GNOME_DESKTOP_SESSION_ID",
+    "MATE_DESKTOP_SESSION_ID",
+    "DESKTOP_SESSION",
+)
+# xdg-open splits BROWSER on colons and spaces, so the stub path avoids both.
+_BROWSER_GUARD_SAFE_PARENT = re.compile(r"/[A-Za-z0-9._/-]*")
+BROWSER_SIGN_IN_COMMANDS = {"antigravity": ("Antigravity", "agy")}
+
+
+class BrowserSignInBlocked(Exception):
+    """A background read asked for a browser, so it was stopped."""
+
+
+def browser_sign_in_message(provider: str) -> str:
+    """User-visible text for a read that wanted an interactive browser sign-in."""
+    known = BROWSER_SIGN_IN_COMMANDS.get(provider.lower())
+    if known is None:
+        request = "Sign in to this provider again to see quotas."
+    else:
+        request = f"Sign in to {known[0]} again to see quotas (run: {known[1]})."
+    return request + " If you are offline, they come back on their own once you reconnect."
+
+
+def _browser_guard_parent() -> str | None:
+    for candidate in (os.environ.get("XDG_RUNTIME_DIR"), tempfile.gettempdir(), "/tmp"):
+        if not (
+            candidate
+            and _BROWSER_GUARD_SAFE_PARENT.fullmatch(candidate)
+            and os.path.isdir(candidate)
+            and os.access(candidate, os.W_OK | os.X_OK)
+        ):
+            continue
+        try:
+            # The stub must be executable, so a noexec mount cannot hold it.
+            if os.statvfs(candidate).f_flag & getattr(os, "ST_NOEXEC", 0):
+                continue
+        except OSError:
+            continue
+        return candidate
+    return None
+
+
+@contextmanager
+def browser_guard(base_environment: dict[str, str] | None = None):
+    """Yield an environment where no child can open a browser, plus the marker
+    file that appears when one tries. The marker is None when no private
+    directory is available, and then openers are only neutralized."""
+    environment = dict(os.environ if base_environment is None else base_environment)
+    for name in BROWSER_GUARD_CLEARED_VARIABLES:
+        environment.pop(name, None)
+    # X-Generic makes xdg-open skip every desktop launcher and run BROWSER.
+    environment["XDG_CURRENT_DESKTOP"] = "X-Generic"
+    directory = _install_browser_guard()
+    if directory is None:
+        environment["BROWSER"] = "true"
+        yield environment, None
+        return
+    try:
+        stubs = directory / "bin"
+        environment["BROWSER"] = str(stubs / "kodexbar-browser-guard")
+        environment["PATH"] = os.pathsep.join(filter(None, (str(stubs), environment.get("PATH"))))
+        yield environment, directory / "browser-requested"
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def _install_browser_guard() -> Path | None:
+    """Create a private directory with the opener stubs, or None when that fails."""
+    parent = _browser_guard_parent()
+    if parent is None:
+        return None
+    directory: Path | None = None
+    try:
+        directory = Path(tempfile.mkdtemp(prefix="kodexbar-browser-guard-", dir=parent))
+        stubs = directory / "bin"
+        stubs.mkdir()
+        stub = stubs / "kodexbar-browser-guard"
+        stub.write_text(
+            "#!/bin/sh\n"
+            "# A KodexBar background quota read tried to open a browser.\n"
+            f": 2>/dev/null > {shlex.quote(str(directory / 'browser-requested'))}\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o700)
+        for name in BROWSER_OPENER_COMMANDS:
+            (stubs / name).symlink_to(stub.name)
+    except OSError:
+        if directory is not None:
+            shutil.rmtree(directory, ignore_errors=True)
+        return None
+    return directory
+
+
+def _process_stat(pid: int) -> tuple[str, int, int] | None:
+    """Return (state, parent pid, start time) from /proc, or None when unavailable."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as handle:
+            raw = handle.read()
+    except OSError:
+        return None
+    # The command name may hold spaces or parentheses. The fields after the last ")" are fixed.
+    fields = raw[raw.rfind(b")") + 2 :].split()
+    try:
+        return fields[0].decode("ascii", "replace"), int(fields[1]), int(fields[19])
+    except (IndexError, ValueError):
+        return None
+
+
+def process_descendants(root: int) -> list[tuple[int, int]]:
+    """Snapshot (pid, start time) of every descendant of root, children before parents."""
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return []
+    children: dict[int, list[tuple[int, int]]] = {}
+    for name in names:
+        if not name.isdigit():
+            continue
+        stat = _process_stat(int(name))
+        if stat is not None:
+            children.setdefault(stat[1], []).append((int(name), stat[2]))
+    found: list[tuple[int, int]] = []
+    pending = [root]
+    seen = {root}
+    while pending:
+        for child in children.get(pending.pop(), []):
+            if child[0] not in seen:
+                seen.add(child[0])
+                found.append(child)
+                pending.append(child[0])
+    return found[::-1]
+
+
+def _running(processes: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Keep the processes that still run, skipping zombies and reused process ids."""
+    running = []
+    for pid, started in processes:
+        stat = _process_stat(pid)
+        if stat is not None and stat[0] != "Z" and stat[2] == started:
+            running.append((pid, started))
+    return running
+
+
+def _signal_processes(processes: list[tuple[int, int]], signum: int) -> None:
+    for pid, _started in _running(processes):
+        try:
+            os.kill(pid, signum)
+        except OSError:
+            pass
+
+
+def stop_process_tree(process: subprocess.Popen[str]) -> None:
+    """Stop a read and everything it started, also children in their own process group.
+
+    codexbar starts agy in a new process group, so killing codexbar alone leaves
+    agy waiting for its sign-in. Children stop first, so codexbar sees them exit
+    and removes its own temporary files.
+    """
+    if process.poll() is not None:
+        return
+    descendants = process_descendants(process.pid)
+    _signal_processes(descendants, signal.SIGTERM)
+    try:
+        process.wait(timeout=PROCESS_TREE_STOP_SECONDS)
+    except subprocess.TimeoutExpired:
+        process.terminate()
+        try:
+            process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+    deadline = time.monotonic() + 1
+    while _running(descendants) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    _signal_processes(descendants, signal.SIGKILL)
+
+
+def _await_background_read(
+    process: subprocess.Popen[str],
+    command: list[str],
+    timeout: float | None,
+    marker: Path | None,
+) -> subprocess.CompletedProcess[str]:
+    deadline = None if timeout is None else time.monotonic() + timeout
+    grace_deadline: float | None = None
+    while True:
+        try:
+            stdout, stderr = process.communicate(timeout=BROWSER_GUARD_POLL_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
+        else:
+            requested = grace_deadline is not None or (marker is not None and marker.exists())
+            if requested and process.returncode != 0:
+                raise BrowserSignInBlocked(command[0])
+            return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+        now = time.monotonic()
+        if grace_deadline is None and marker is not None and marker.exists():
+            grace_deadline = now + BROWSER_GUARD_GRACE_SECONDS
+        expired = deadline is not None and now >= deadline
+        if grace_deadline is not None and (expired or now >= grace_deadline):
+            raise BrowserSignInBlocked(command[0])
+        if expired:
+            raise subprocess.TimeoutExpired(command, timeout)
+
+
+def run_background_read(
+    command: list[str],
+    *,
+    timeout: float | None,
+    capture: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    """Run an upstream read that can never open a browser.
+
+    Raises BrowserSignInBlocked when a child asks for a browser and the read does
+    not succeed within BROWSER_GUARD_GRACE_SECONDS, and subprocess.TimeoutExpired
+    after timeout. Both stop the whole process tree.
+    """
+    if IS_WINDOWS:
+        # Windows has no xdg-open and no /proc, so the plain call stays.
+        return subprocess.run(command, capture_output=capture, text=True, timeout=timeout, check=False)
+    pipe = subprocess.PIPE if capture else None
+    with browser_guard() as (environment, marker):
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=pipe,
+            stderr=pipe,
+            text=True,
+            env=environment,
+        )
+        try:
+            return _await_background_read(process, command, timeout, marker)
+        finally:
+            stop_process_tree(process)
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    stream.close()
+
+
 def upstream_entries(provider: str, source: str | None) -> list[Any]:
     executable = upstream_path()
     if executable is None:
@@ -6078,7 +6582,9 @@ def upstream_entries(provider: str, source: str | None) -> list[Any]:
     if source:
         command.extend(["--source", source])
     try:
-        completed = subprocess.run(command, capture_output=True, text=True, timeout=TIMEOUT_SECONDS, check=False)
+        completed = run_background_read(command, timeout=TIMEOUT_SECONDS)
+    except BrowserSignInBlocked as error:
+        raise FetchFallback(browser_sign_in_message(provider), "authentication", False) from error
     except subprocess.TimeoutExpired as error:
         raise FetchFallback(
             f"upstream codexbar timed out after {TIMEOUT_SECONDS} seconds",
@@ -6616,8 +7122,260 @@ def fetch_provider(
     return stamp(fallback_entry(normalized, source))
 
 
-def fetch_profile(profile: ProviderProfile, source: str | None, home: Path | None = None) -> list[Any]:
+# --- Claude rows signed in to another row's account ---
+#
+# Any program that starts Claude Code without CLAUDE_CONFIG_DIR writes into the
+# default folder. When it carries another account's sign-in, the default row
+# starts showing that other account's quota. KodexBar remembers which account
+# each row had while it was the only row with it, so it can tell which row
+# changed and say so instead of repeating another account's numbers.
+
+CLAUDE_ACCOUNT_MISMATCH_CATEGORY = "account_mismatch"
+CLAUDE_ACCOUNT_STATE_VERSION = 1
+
+
+def claude_account_state_path(home: Path | None = None) -> Path:
+    return user_config_directory(home) / "kodexbar-suite" / "claude-accounts.json"
+
+
+def _claude_profile_config_dir(profile: ProviderProfile) -> Path | None:
+    source = profile.credential_source
+    if source.kind == "claude-config-dir" and source.config_dir is not None:
+        return Path(source.config_dir).expanduser()
+    return None
+
+
+def claude_profile_account(profile: ProviderProfile, home: Path | None = None) -> str | None:
+    """Fingerprint of the account this row's Claude folder is signed in to, or None.
+
+    Reads only the account block Claude Code keeps in its config, never the
+    credentials. Only a hash is kept, so no e-mail address or account id is stored.
+    """
+    config_dir = _claude_profile_config_dir(profile)
+    path = config_dir / ".claude.json" if config_dir is not None else claude_user_config_path(home)
+    try:
+        config = read_json(path)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError, ValueError):
+        return None
+    account = config.get("oauthAccount") if isinstance(config, dict) else None
+    if not isinstance(account, dict):
+        return None
+    person = account.get("accountUuid") or account.get("emailAddress")
+    if not isinstance(person, str) or not person.strip():
+        return None
+    organization = account.get("organizationUuid")
+    organization_text = organization.strip().lower() if isinstance(organization, str) else ""
+    key = f"{person.strip().lower()}|{organization_text}"
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+
+
+def _claude_profile_name(profile: ProviderProfile) -> str:
+    return profile.profile_label or profile.profile_id
+
+
+def _join_profile_names(names: list[str]) -> str:
+    if len(names) <= 1:
+        return "".join(names)
+    return ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def claude_profile_login_hint(profile: ProviderProfile) -> str:
+    config_dir = _claude_profile_config_dir(profile)
+    if config_dir is None:
+        return "claude auth login"
+    if IS_WINDOWS:
+        return f'$env:CLAUDE_CONFIG_DIR="{config_dir}"; claude auth login'
+    text = str(config_dir)
+    if not re.fullmatch(r"[A-Za-z0-9_./~+-]+", text):
+        text = "'" + text.replace("'", "'\\''") + "'"
+    return f"CLAUDE_CONFIG_DIR={text} claude auth login"
+
+
+def claude_account_owned_message(profile: ProviderProfile, owners: list[ProviderProfile]) -> str:
+    name = _claude_profile_name(profile)
+    others = _join_profile_names([_claude_profile_name(owner) for owner in owners])
+    return (
+        f"{name} is signed in with {others}'s Claude account, so this row would show "
+        f"{others}'s quota. Sign {name} back in to its own account "
+        f"(run: {claude_profile_login_hint(profile)})."
+    )
+
+
+def claude_account_shared_message(profile: ProviderProfile, others: list[ProviderProfile]) -> str:
+    name = _claude_profile_name(profile)
+    names = _join_profile_names([name] + [_claude_profile_name(other) for other in others])
+    return (
+        f"{names} are signed in with the same Claude account, so these rows "
+        f"would show the same quota. If {name} should use another account, sign it in "
+        f"again (run: {claude_profile_login_hint(profile)})."
+    )
+
+
+def _read_claude_account_state(home: Path | None) -> dict[str, dict[str, str]]:
+    try:
+        payload = read_json(claude_account_state_path(home))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError, ValueError):
+        return {}
+    if not isinstance(payload, dict) or payload.get("version") != CLAUDE_ACCOUNT_STATE_VERSION:
+        return {}
+    rows = payload.get("profiles")
+    if not isinstance(rows, dict):
+        return {}
+    state: dict[str, dict[str, str]] = {}
+    for profile_id, row in rows.items():
+        if not isinstance(profile_id, str) or not isinstance(row, dict):
+            continue
+        kept = {
+            key: value
+            for key, value in row.items()
+            if key in ("own", "seen") and isinstance(value, str) and value
+        }
+        if kept:
+            state[profile_id] = kept
+    return state
+
+
+def _write_claude_account_state(home: Path | None, state: dict[str, dict[str, str]]) -> None:
+    path = claude_account_state_path(home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary_name = tempfile.mkstemp(prefix=".claude-accounts.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(
+                {"version": CLAUDE_ACCOUNT_STATE_VERSION, "profiles": state},
+                handle,
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_name, path)
+    finally:
+        try:
+            os.unlink(temporary_name)
+        except FileNotFoundError:
+            pass
+
+
+def _forget_claude_usage_of_previous_account(profile: ProviderProfile, home: Path | None) -> None:
+    """Drop the quota and cooldown KodexBar saved while this folder had another account."""
+    config_dir = _claude_profile_config_dir(profile)
+    for path in (
+        claude_saved_usage_path(home, config_dir=config_dir),
+        claude_usage_poll_path(home, config_dir=config_dir),
+    ):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def judge_claude_profile_accounts(
+    profiles: list[ProviderProfile],
+    accounts: dict[str, str],
+    state: dict[str, dict[str, str]],
+) -> dict[str, str]:
+    """Message for every Claude row that would repeat another row's account.
+
+    ``accounts`` maps profile id to the current account fingerprint and
+    ``state`` holds the account each row had while it was the only one with it.
+    When exactly one row in the group owned the account, the others are the
+    rows that changed. When that cannot be told, every row in the group is told.
+    """
+    groups: dict[str, list[ProviderProfile]] = {}
+    for profile in profiles:
+        fingerprint = accounts.get(profile.profile_id)
+        if fingerprint is not None:
+            groups.setdefault(fingerprint, []).append(profile)
+    messages: dict[str, str] = {}
+    for fingerprint, members in groups.items():
+        if len(members) < 2:
+            continue
+        owners = [m for m in members if state.get(m.profile_id, {}).get("own") == fingerprint]
+        if len(owners) == 1:
+            for member in members:
+                if member is not owners[0]:
+                    messages[member.profile_id] = claude_account_owned_message(member, owners)
+            continue
+        for member in members:
+            others = [other for other in members if other is not member]
+            messages[member.profile_id] = claude_account_shared_message(member, others)
+    return messages
+
+
+def check_claude_profile_accounts(
+    profiles: list[ProviderProfile],
+    home: Path | None = None,
+) -> dict[tuple[str, str], str]:
+    """Find Claude rows signed in to another row's account before any quota is read.
+
+    Also forgets the quota a row saved under its previous account, so a row that
+    signs back in never shows the other account's numbers from the cache.
+    """
+    claude_rows = [p for p in profiles if p.provider == "claude"]
+    if not claude_rows:
+        return {}
+    accounts: dict[str, str] = {}
+    for profile in claude_rows:
+        fingerprint = claude_profile_account(profile, home)
+        if fingerprint is not None:
+            accounts[profile.profile_id] = fingerprint
+    if not accounts:
+        return {}
+    writable = not quota_read_only()
+
+    def evaluate(state: dict[str, dict[str, str]]) -> dict[str, str]:
+        messages = judge_claude_profile_accounts(claude_rows, accounts, state)
+        if not writable:
+            return messages
+        before = json.dumps(state, sort_keys=True)
+        counts: dict[str, int] = {}
+        for fingerprint in accounts.values():
+            counts[fingerprint] = counts.get(fingerprint, 0) + 1
+        for profile in claude_rows:
+            fingerprint = accounts.get(profile.profile_id)
+            if fingerprint is None:
+                continue
+            row = state.setdefault(profile.profile_id, {})
+            if row.get("seen") not in (None, fingerprint):
+                _forget_claude_usage_of_previous_account(profile, home)
+            row["seen"] = fingerprint
+            if counts[fingerprint] == 1:
+                row["own"] = fingerprint
+        if json.dumps(state, sort_keys=True) != before:
+            _write_claude_account_state(home, state)
+        return messages
+
+    try:
+        if writable:
+            lock = claude_account_state_path(home).with_name("claude-accounts.lock")
+            with _exclusive_file_lock(lock):
+                messages = evaluate(_read_claude_account_state(home))
+        else:
+            messages = evaluate(_read_claude_account_state(home))
+    except OSError:
+        messages = judge_claude_profile_accounts(claude_rows, accounts, _read_claude_account_state(home))
+    return {("claude", profile_id): message for profile_id, message in messages.items()}
+
+
+def claude_account_mismatch_entry(profile: ProviderProfile, message: str) -> dict[str, Any]:
+    return stamp_profile_fields(
+        provider_error(profile.provider, "claude", message, CLAUDE_ACCOUNT_MISMATCH_CATEGORY, False),
+        profile,
+    )
+
+
+def fetch_profile(
+    profile: ProviderProfile,
+    source: str | None,
+    home: Path | None = None,
+    crossed: dict[tuple[str, str], str] | None = None,
+) -> list[Any]:
     """Fetch one configured profile; never lets unexpected exceptions escape unstamped."""
+    notice = (crossed or {}).get((profile.provider, profile.profile_id))
+    if notice is not None:
+        # Reading this row would spend another account's quota check and show its numbers.
+        return [claude_account_mismatch_entry(profile, notice)]
     try:
         return fetch_provider(profile.provider, source, home, profile=profile)
     except Exception:
@@ -6639,18 +7397,19 @@ def fetch_profiles(
     profiles: list[ProviderProfile],
     source: str | None,
     home: Path | None = None,
+    crossed: dict[tuple[str, str], str] | None = None,
 ) -> list[Any]:
     """Fetch many profiles with bounded parallelism, preserving provider then profile order."""
     if not profiles:
         return []
     if len(profiles) == 1:
-        return fetch_profile(profiles[0], source, home)
+        return fetch_profile(profiles[0], source, home, crossed)
 
     results: dict[int, list[Any]] = {}
     workers = min(PROFILE_FETCH_MAX_WORKERS, len(profiles))
     with ThreadPoolExecutor(max_workers=workers) as executor:
         future_map = {
-            executor.submit(fetch_profile, profile, source, home): index
+            executor.submit(fetch_profile, profile, source, home, crossed): index
             for index, profile in enumerate(profiles)
         }
         for future in as_completed(future_map):
@@ -6720,7 +7479,15 @@ def delegate_whole_call(arguments: list[str], executable: str | None = None) -> 
     if resolved is None:
         print("kodexbar-quotas: upstream codexbar is not installed", file=sys.stderr)
         return 127
-    return subprocess.call([resolved, *arguments])
+    if arguments[:1] != ["usage"]:
+        return subprocess.call([resolved, *arguments])
+    # The widget runs usage reads in the background, so they get the browser guard too.
+    try:
+        return run_background_read([resolved, *arguments], timeout=None, capture=False).returncode
+    except BrowserSignInBlocked:
+        provider = arguments[arguments.index("--provider") + 1] if "--provider" in arguments[:-1] else ""
+        print(f"kodexbar-quotas: {browser_sign_in_message(provider)}", file=sys.stderr)
+        return 1
 
 
 def print_json(value: Any, pretty: bool) -> None:
@@ -6953,6 +7720,9 @@ def login_argv_for_profile(
     env_updates: dict[str, str] = {}
     if normalized == "codex":
         if profile.credential_source.kind == "codex-auth" and profile.credential_source.auth_file:
+            if profile.credential_source.auth_file.name != "auth.json":
+                raise ValueError("Codex sign-in writes auth.json. Add a managed Codex account for guided sign-in "
+                                 "without replacing another credential file.")
             env_updates["CODEX_HOME"] = str(profile.credential_source.auth_file.parent)
         elif profile.profile_id == "default":
             pass
@@ -6985,15 +7755,45 @@ def login_argv_for_profile(
     raise ValueError("Only Codex, Claude and Grok support guided sign-in right now.")
 
 
+# Environment a Claude sign-in must not inherit: another account's folder or token
+# would put the new sign-in in the wrong row, or stand in for it.
+CLAUDE_LOGIN_DROPPED_ENV = (
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+)
+
+
+def login_environment(
+    provider: str,
+    env_updates: dict[str, str],
+    base: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Environment for a profile sign-in, so it writes to that profile's folder only."""
+    env = dict(os.environ if base is None else base)
+    if provider.strip().lower() == "claude":
+        # The default Claude row always reads ~/.claude, whatever CLAUDE_CONFIG_DIR says.
+        for key in CLAUDE_LOGIN_DROPPED_ENV:
+            env.pop(key, None)
+    env.update(env_updates)
+    return env
+
+
 def open_login_terminal(
     provider: str,
     profile_id: str,
     home: Path | None = None,
+    *,
+    wait: bool = False,
 ) -> str:
-    """Open a visible terminal for native CLI login. Returns a short user message."""
+    """Open a visible terminal for native CLI login. Returns a short user message.
+
+    With wait, return only after the terminal closes, so the caller can refresh then.
+    """
     argv, env_updates, hint = login_argv_for_profile(provider, profile_id, home)
-    env = os.environ.copy()
-    env.update(env_updates)
+    env = login_environment(provider, env_updates)
     # Hold the window so the user can read success or errors after login.
     if IS_WINDOWS:
         # `start` resolves npm .cmd shims itself and keeps the console open.
@@ -7001,8 +7801,10 @@ def open_login_terminal(
             ["cmd", "/c", "start", "", *argv],
         ]
     else:
+        # The row's folder travels in the environment. A Konsole that runs as a single process gives a
+        # new window the environment of the one already open, so the sign-in needs its own process.
         launchers = [
-            ["konsole", "--hold", "-e", *argv],
+            ["konsole", "--separate", "--hold", "-e", *argv],
             ["xdg-terminal-exec", "--", *argv],
             ["gnome-terminal", "--", *argv],
             ["xterm", "-hold", "-e", *argv],
@@ -7012,7 +7814,9 @@ def open_login_terminal(
         if not command_on_path(launcher[0]):
             continue
         try:
-            subprocess.Popen(launcher, env=env, **new_console_spawn_kwargs())
+            process = subprocess.Popen(launcher, env=env, **new_console_spawn_kwargs())
+            if wait:
+                process.wait()
             label = profile_id
             return f"Opened sign-in for {provider}/{label}. {hint}"
         except OSError as error:
@@ -7033,7 +7837,7 @@ def _parse_profiles_kv(arguments: list[str]) -> dict[str, str | bool]:
     index = 0
     while index < len(arguments):
         argument = arguments[index]
-        if argument in ("--json", "--json-only", "--login", "--delete-files"):
+        if argument in ("--json", "--json-only", "--login", "--delete-files", "--wait"):
             values[argument.lstrip("-")] = True
             # normalize names
             if argument == "--json-only":
@@ -7167,7 +7971,7 @@ def profiles_command(arguments: list[str]) -> int:
             print("kodexbar-quotas profiles login: --id is required", file=sys.stderr)
             return 2
         try:
-            print(open_login_terminal(provider, profile_id))
+            print(open_login_terminal(provider, profile_id, wait=options.get("wait") is True))
         except ValueError as error:
             print(str(error), file=sys.stderr)
             return 1
@@ -7212,8 +8016,13 @@ def main(arguments: list[str]) -> int:
         except ProfilesConfigError as error:
             print_json([profiles_config_error_entry(error.message)], pretty)
             return 0
+        # A Claude row signed in to another row's account is reported, not read.
+        crossed = check_claude_profile_accounts(targets)
         # Native providers fetch per profile; passthrough providers still go through fetch_provider.
-        usage_entries = fetch_profiles(targets, source)
+        if crossed:
+            usage_entries = fetch_profiles(targets, source, crossed=crossed)
+        else:
+            usage_entries = fetch_profiles(targets, source)
         print_json(usage_entries, pretty)
         return 0
 

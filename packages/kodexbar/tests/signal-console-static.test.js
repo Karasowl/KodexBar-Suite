@@ -36,8 +36,18 @@ assert.match(
 )
 assert.match(
     qml,
-    /function launchLoginCommand\(argv(?:, provider)?\)[\s\S]{0,500}konsole --hold -e/,
+    /function launchLoginCommand\(argv, provider, profileId\)[\s\S]{0,1200}konsole --hold -e/,
     "sign-in opens a held terminal so the login stays visible"
+)
+assert.match(
+    qml,
+    /function launchLoginCommand\(argv, provider, profileId\)[\s\S]{0,900}profiles login --provider [\s\S]{0,120} --id [\s\S]{0,80} --wait/,
+    "a row with its own account signs in through the engine, which knows that row's folder"
+)
+assert.match(
+    qml,
+    /onClicked: root\.launchLoginCommand\([\s\S]{0,200}root\.activeEntry\.profileId/,
+    "the error card passes the row's account to the sign-in"
 )
 assert.match(topBar, /label: i18n\("Providers"\)/, "provider navigation has a visible label")
 assert.doesNotMatch(topBar, /label: i18n\("Local"\)/, "local navigation is parked")

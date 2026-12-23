@@ -1,16 +1,23 @@
 from __future__ import annotations
 
+import contextlib
+from datetime import datetime, timezone
 import importlib.machinery
 import importlib.util
+import io
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.request import ProxyHandler
 import json
 import os
 from pathlib import Path
 import re
+import shlex
+import shutil
+import signal
 import sqlite3
 import struct
 import subprocess
+import sys
 import tempfile
 import textwrap
 import threading
@@ -433,10 +440,71 @@ class QuotasEngineTests(unittest.TestCase):
         ):
             entry = quotas.fetch_claude()
         self.assertEqual(entry["error"]["kind"], "provider")
-        self.assertIn("rate limited", entry["error"]["message"])
+        self.assertIn("rate limiting", entry["error"]["message"])
+        self.assertNotIn("Refresh", entry["error"]["message"])
         self.assertEqual(entry["error"]["category"], "rate_limit")
         self.assertFalse(entry["error"]["retryable"])
         self.assertEqual(entry["engine"], "kodexbar")
+
+    def test_claude_429_waits_as_long_as_retry_after_asks(self) -> None:
+        cases = (
+            ("1036", 1036),
+            ("30", quotas.CLAUDE_USAGE_POLL_COOLDOWN_SECONDS),
+            ("999999", quotas.CLAUDE_USAGE_RETRY_AFTER_MAX_SECONDS),
+            ("soon", quotas.CLAUDE_USAGE_POLL_COOLDOWN_SECONDS),
+            (None, quotas.CLAUDE_USAGE_POLL_COOLDOWN_SECONDS),
+        )
+        for retry_after, expected_wait in cases:
+            def fake_get(url, headers, *, response_headers=None, value=retry_after):
+                if response_headers is not None and value is not None:
+                    response_headers["retry-after"] = value
+                return 429, b'{"error":{"type":"rate_limit_error"}}'
+
+            with self.subTest(retry_after=retry_after), tempfile.TemporaryDirectory() as directory, patch.object(
+                quotas, "claude_access_token", return_value="token"
+            ), patch.object(quotas, "refresh_claude_credentials", return_value=None), patch.object(
+                quotas, "http_get", side_effect=fake_get
+            ) as http:
+                home = Path(directory)
+                before = time.time()
+                first = quotas.fetch_claude(home)
+                until = float(quotas.claude_usage_poll_path(home).read_text(encoding="utf-8"))
+                self.assertGreaterEqual(until, before + expected_wait)
+                self.assertLessEqual(until, time.time() + expected_wait + 1)
+                clock = datetime.fromtimestamp(until).strftime("%H:%M")
+                self.assertIn(f"at {clock}", first["error"]["message"])
+                second = quotas.fetch_claude(home)
+                self.assertEqual(second["error"]["category"], "rate_limit")
+                self.assertIn(f"at {clock}", second["error"]["message"])
+                self.assertEqual(http.call_count, 1)
+
+    def test_retry_after_reads_seconds_and_http_dates(self) -> None:
+        now = datetime(2026, 11, 26, 21, 40, 36, tzinfo=timezone.utc).timestamp()
+        self.assertEqual(quotas.retry_after_seconds({"Retry-After": "1036"}, now), 1036)
+        self.assertEqual(quotas.retry_after_seconds({"retry-after": " 60 "}, now), 60)
+        self.assertEqual(
+            quotas.retry_after_seconds({"Retry-After": "Thu, 26 Nov 2026 21:57:52 GMT"}, now),
+            1036,
+        )
+        self.assertEqual(
+            quotas.retry_after_seconds({"Retry-After": "Thu, 26 Nov 2026 21:00:00 GMT"}, now),
+            0,
+        )
+        for value in ("", "soon", "-5", "1.5", "²"):
+            with self.subTest(value=value):
+                self.assertIsNone(quotas.retry_after_seconds({"Retry-After": value}, now))
+        self.assertIsNone(quotas.retry_after_seconds({}, now))
+
+    def test_claude_usage_cooldown_ignores_an_unreadable_wait(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            path = quotas.claude_usage_poll_path(home)
+            path.parent.mkdir(parents=True)
+            for value in ("inf", "nan", "garbage", str(int(time.time()) - 5)):
+                with self.subTest(value=value):
+                    path.write_text(value, encoding="utf-8")
+                    self.assertIsNone(quotas.claude_usage_poll_until(home))
+                    self.assertFalse(quotas.claude_usage_poll_cooling(home))
 
     def test_claude_usage_cooldown_without_saved_usage_stops_polling(self) -> None:
         for statuses in ((429,), (401, 429)):
@@ -463,6 +531,304 @@ class QuotasEngineTests(unittest.TestCase):
             self.assertEqual(entry["error"]["category"], category)
             self.assertFalse(entry["error"]["retryable"])
             self.assertIn(f"HTTP {status}", entry["error"]["message"])
+
+    # --- Claude Desktop fallback: synthetic HOME, mocked HTTP, invented organizations ---
+
+    DESKTOP_ORG = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"
+    OTHER_ORG = "f0e1d2c3-b4a5-4968-8776-5a4b3c2d1e0f"
+    FORBIDDEN_ORG_BODY = json.dumps({
+        "type": "error",
+        "error": {
+            "type": "permission_error",
+            "message": "OAuth authentication is currently not allowed for this organization.",
+            "details": {"error_visibility": "user_facing", "error_code": "oauth_not_allowed_for_organization"},
+        },
+        "request_id": "req_synthetic",
+    }).encode("utf-8")
+
+    @staticmethod
+    def _write_claude_account(directory: Path, account: dict | None) -> None:
+        """Write the .claude.json that Claude Code keeps for one sign-in."""
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / ".claude.json"
+        if account is None:
+            path.unlink(missing_ok=True)
+            return
+        path.write_text(json.dumps({"oauthAccount": account}), encoding="utf-8")
+
+    @staticmethod
+    def _write_desktop_history(home: Path, folder: str, samples: list, version: object = 2) -> Path:
+        path = home / ".config" / folder / "plan-usage-history.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"version": version, "samples": samples}), encoding="utf-8")
+        return path
+
+    @staticmethod
+    def _desktop_sample(organization: str, minutes_ago: float, weekly: object, five_hour: object = None) -> dict:
+        usage = {"sd": weekly}
+        if five_hour is not None:
+            usage["fh"] = five_hour
+        return {"t": int((time.time() - minutes_ago * 60) * 1000), "org": organization, "u": usage}
+
+    @staticmethod
+    def _fetch_claude_answering(status: int, body: bytes = b"{}") -> dict:
+        with patch.object(quotas, "claude_access_token", return_value="token"), patch.object(
+            quotas, "refresh_claude_credentials", return_value=None
+        ), patch.object(quotas, "http_get", return_value=(status, body)):
+            return quotas.fetch_claude()
+
+    def test_rate_limited_claude_account_shows_claude_desktop_usage(self) -> None:
+        home = quotas.home_directory()
+        self._write_claude_account(home, {"organizationUuid": self.DESKTOP_ORG})
+        newest = self._desktop_sample(self.DESKTOP_ORG, 10, 23)
+        self._write_desktop_history(home, "Claude", [
+            self._desktop_sample(self.DESKTOP_ORG, 40, 21, 50),
+            newest,
+            self._desktop_sample(self.OTHER_ORG, 1, 88, 99),
+        ])
+
+        def fake_get(url, headers, *, response_headers=None):
+            if response_headers is not None:
+                response_headers["retry-after"] = "1036"
+            return 429, b'{"error":{"type":"rate_limit_error"}}'
+
+        with patch.object(quotas, "claude_access_token", return_value="token"), patch.object(
+            quotas, "refresh_claude_credentials", return_value=None
+        ), patch.object(quotas, "http_get", side_effect=fake_get) as http:
+            first = quotas.fetch_claude()
+            second = quotas.fetch_claude()
+        # The Retry-After wait still holds the endpoint while Desktop data is shown.
+        self.assertEqual(http.call_count, 1)
+        until = float(quotas.claude_usage_poll_path(home).read_text(encoding="utf-8"))
+        self.assertGreaterEqual(until, time.time() + 1000)
+        for entry in (first, second):
+            self.assertNotIn("error", entry)
+            self.assertEqual(entry["provider"], "claude")
+            self.assertEqual(entry["source"], "claude-desktop")
+            self.assertEqual(entry["engine"], "kodexbar")
+            self.assertEqual(entry["usage"]["secondary"], {"usedPercent": 23, "windowMinutes": 10080})
+            # Only the newest sample counts, and it carries no five-hour figure.
+            self.assertIsNone(entry["usage"]["primary"])
+            self.assertIsNone(entry["usage"]["tertiary"])
+            self.assertEqual(entry["usage"]["updatedAt"], quotas.unix_seconds_to_iso(newest["t"] / 1000))
+            self.assertEqual(entry["fallback"]["source"], "claude-desktop")
+            reason = entry["fallback"]["reason"]
+            self.assertEqual(reason["category"], "rate_limit")
+            self.assertFalse(reason["retryable"])
+            self.assertIn("rate limiting", reason["message"])
+            self.assertIn(datetime.fromtimestamp(until).strftime("%H:%M"), reason["message"])
+        # Desktop data never becomes a saved OAuth reading.
+        self.assertFalse(quotas.claude_saved_usage_path(home).exists())
+
+    def test_forbidden_claude_organization_shows_its_own_desktop_usage(self) -> None:
+        home = quotas.home_directory()
+        work = home / ".claude-work"
+        self._write_claude_account(home, {"organizationUuid": self.OTHER_ORG})
+        self._write_claude_account(work, {"organizationUuid": self.DESKTOP_ORG})
+        self._write_desktop_history(home, "Claude", [self._desktop_sample(self.OTHER_ORG, 2, 67, 5)])
+        self._write_desktop_history(home, "Claude-work", [self._desktop_sample(self.DESKTOP_ORG, 20, 62, 30)])
+        profile = quotas.ProviderProfile(
+            "claude", "work", "Work",
+            quotas.CredentialSource(kind="claude-config-dir", config_dir=work),
+            0, 1,
+        )
+        with patch.object(quotas, "claude_access_token", return_value="token"), patch.object(
+            quotas, "refresh_claude_credentials", return_value=None
+        ), patch.object(quotas, "http_get", return_value=(403, self.FORBIDDEN_ORG_BODY)), patch.object(
+            quotas, "upstream_entries", side_effect=AssertionError("ambient account queried")
+        ):
+            entry = quotas.fetch_provider("claude", None, home, profile=profile)[0]
+        self.assertEqual(entry["profileId"], "work")
+        self.assertEqual(entry["profileLabel"], "Work")
+        self.assertEqual(entry["source"], "claude-desktop")
+        self.assertEqual(entry["usage"]["primary"], {"usedPercent": 30, "windowMinutes": 300})
+        self.assertEqual(entry["usage"]["secondary"], {"usedPercent": 62, "windowMinutes": 10080})
+        reason = entry["fallback"]["reason"]
+        self.assertEqual(reason["category"], "entitlement")
+        self.assertFalse(reason["retryable"])
+        self.assertIn("HTTP 403", reason["message"])
+        self.assertIn("oauth_not_allowed_for_organization", reason["message"])
+
+    def test_claude_403_names_an_organization_that_refuses_oauth(self) -> None:
+        entry = self._fetch_claude_answering(403, self.FORBIDDEN_ORG_BODY)
+        self.assertEqual(entry["error"]["category"], "entitlement")
+        self.assertIn("does not allow OAuth sign-in", entry["error"]["message"])
+        self.assertIn("HTTP 403, oauth_not_allowed_for_organization", entry["error"]["message"])
+        self.assertNotIn("fallback", entry)
+        for body in (b"{}", b"not json", b"\xff\xfe", b"[1]", b'{"error":{"details":{"error_code":"other_code"}}}'):
+            with self.subTest(body=body):
+                entry = self._fetch_claude_answering(403, body)
+                self.assertEqual(entry["error"]["message"], "Claude OAuth denied access to usage data (HTTP 403)")
+
+    def test_claude_desktop_usage_never_mixes_accounts(self) -> None:
+        home = quotas.home_directory()
+        self._write_desktop_history(home, "Claude", [
+            self._desktop_sample(self.OTHER_ORG, 1, 88, 99),
+            self._desktop_sample(self.DESKTOP_ORG.upper(), 1, 77),
+            self._desktop_sample(" " + self.DESKTOP_ORG, 1, 66),
+        ])
+        # A folder outside Claude Desktop's naming is never read.
+        self._write_desktop_history(home, "Other", [self._desktop_sample(self.DESKTOP_ORG, 1, 55)])
+        accounts = (
+            None,
+            {},
+            {"organizationUuid": ""},
+            {"organizationUuid": "   "},
+            {"organizationUuid": 7},
+            {"organizationUuid": self.DESKTOP_ORG},
+        )
+        poll = quotas.claude_usage_poll_path(home)
+        for account in accounts:
+            with self.subTest(account=account):
+                self._write_claude_account(home, account)
+                for status, category in ((429, "rate_limit"), (403, "entitlement")):
+                    poll.unlink(missing_ok=True)
+                    entry = self._fetch_claude_answering(status)
+                    self.assertEqual(entry["error"]["category"], category)
+                    self.assertNotIn("fallback", entry)
+
+    def test_claude_desktop_usage_needs_a_recent_valid_sample(self) -> None:
+        home = quotas.home_directory()
+        self._write_claude_account(home, {"organizationUuid": self.DESKTOP_ORG})
+        org = self.DESKTOP_ORG
+        now_ms = int(time.time() * 1000)
+        rejected = {
+            "older than an hour": ([self._desktop_sample(org, 61, 10)], 2),
+            "unknown version": ([self._desktop_sample(org, 5, 10)], 3),
+            "version as text": ([self._desktop_sample(org, 5, 10)], "2"),
+            "weekly missing": ([{"t": now_ms, "org": org, "u": {"fh": 10}}], 2),
+            "weekly as text": ([self._desktop_sample(org, 5, "10")], 2),
+            "weekly as a boolean": ([self._desktop_sample(org, 5, True)], 2),
+            "weekly above 100": ([self._desktop_sample(org, 5, 101)], 2),
+            "weekly below 0": ([self._desktop_sample(org, 5, -1)], 2),
+            "weekly huge integer": ([self._desktop_sample(org, 5, 10 ** 400)], 2),
+            "time as a boolean": ([{"t": True, "org": org, "u": {"sd": 10}}], 2),
+            "time as text": ([{"t": str(now_ms), "org": org, "u": {"sd": 10}}], 2),
+            "time huge integer": ([{"t": 10 ** 400, "org": org, "u": {"sd": 10}}], 2),
+            "far in the future": ([self._desktop_sample(org, -10, 10)], 2),
+            "usage not an object": ([{"t": now_ms, "org": org, "u": [10]}], 2),
+            "sample not an object": (["sample"], 2),
+        }
+        for name, (samples, version) in rejected.items():
+            with self.subTest(name):
+                self._write_desktop_history(home, "Claude", samples, version=version)
+                self.assertIsNone(quotas.read_claude_desktop_usage(home))
+        path = home / ".config" / "Claude" / "plan-usage-history.json"
+        for text in ("{not json", "[]", '{"version": 2, "samples": {}}', '{"version": 2}'):
+            with self.subTest(text=text):
+                path.write_text(text, encoding="utf-8")
+                self.assertIsNone(quotas.read_claude_desktop_usage(home))
+        path.write_bytes(b"\xff\xfe")
+        self.assertIsNone(quotas.read_claude_desktop_usage(home))
+        self._write_desktop_history(home, "Claude", [self._desktop_sample(org, 5, 10)])
+        with patch.object(quotas, "CLAUDE_DESKTOP_USAGE_MAX_BYTES", 10):
+            self.assertIsNone(quotas.read_claude_desktop_usage(home))
+
+        # A damaged five-hour figure is dropped and the weekly one is kept.
+        self._write_desktop_history(home, "Claude", [self._desktop_sample(org, 5, 10, "50")])
+        sample = quotas.read_claude_desktop_usage(home)
+        self.assertEqual(sample[1:], (10, None))
+        # The newest valid sample wins across Desktop folders. A small clock skew is tolerated.
+        self._write_desktop_history(home, "Claude", [
+            self._desktop_sample(org, 30, 31, 41),
+            self._desktop_sample(org, 2, "bad"),
+        ])
+        skewed = self._desktop_sample(org, -2, 33, 43)
+        self._write_desktop_history(home, "Claude-second", [self._desktop_sample(org, 50, 32), skewed])
+        self.assertEqual(quotas.read_claude_desktop_usage(home), (skewed["t"] / 1000, 33, 43))
+        entry = self._fetch_claude_answering(429)
+        self.assertEqual(entry["usage"]["primary"]["usedPercent"], 43)
+        # The reported time never lies in the future.
+        self.assertLessEqual(datetime.fromisoformat(entry["usage"]["updatedAt"].replace("Z", "+00:00")).timestamp(), time.time())
+
+    def test_claude_desktop_fallback_stays_off_on_windows(self) -> None:
+        home = quotas.home_directory()
+        self._write_claude_account(home, {"organizationUuid": self.DESKTOP_ORG})
+        self._write_desktop_history(home, "Claude", [self._desktop_sample(self.DESKTOP_ORG, 5, 40)])
+        self.assertIsNotNone(quotas.read_claude_desktop_usage(home))
+        # Even with Desktop data where %APPDATA% points, Windows keeps the fallback off.
+        with patch.object(quotas, "IS_WINDOWS", True), patch.dict(os.environ, {"APPDATA": str(home / ".config")}):
+            self.assertEqual(quotas.claude_desktop_data_directories(home), [])
+            self.assertIsNone(quotas.read_claude_desktop_usage(home))
+            entry = self._fetch_claude_answering(429)
+        self.assertEqual(entry["error"]["category"], "rate_limit")
+        self.assertNotIn("fallback", entry)
+
+    def test_claude_desktop_does_not_replace_readings_or_other_failures(self) -> None:
+        home = quotas.home_directory()
+        self._write_claude_account(home, {"organizationUuid": self.DESKTOP_ORG})
+        self._write_desktop_history(home, "Claude", [self._desktop_sample(self.DESKTOP_ORG, 5, 40, 20)])
+        poll = quotas.claude_usage_poll_path(home)
+        saved = quotas.claude_saved_usage_path(home)
+
+        def reset() -> None:
+            poll.unlink(missing_ok=True)
+            saved.unlink(missing_ok=True)
+
+        payload = (FIXTURES / "claude-oauth-usage.json").read_bytes()
+        entry = self._fetch_claude_answering(200, payload)
+        self.assertEqual(entry["source"], "claude")
+        self.assertNotIn("fallback", entry)
+
+        # A reading saved earlier still answers a rate limit before Desktop does.
+        reset()
+        saved.parent.mkdir(parents=True, exist_ok=True)
+        saved.write_text(json.dumps({
+            "fetchedAtMs": int((time.time() - 2 * 3600) * 1000),
+            "utilization": {"five_hour": {"utilization": 12}},
+        }), encoding="utf-8")
+        entry = self._fetch_claude_answering(429)
+        self.assertEqual(entry["source"], "claude")
+        self.assertEqual(entry["usage"]["primary"]["usedPercent"], 12)
+        self.assertNotIn("fallback", entry)
+
+        # A sign-in problem keeps its own message, so the user knows to sign in again.
+        reset()
+        entry = self._fetch_claude_answering(401)
+        self.assertEqual(entry["error"]["category"], "authentication")
+        self.assertNotIn("fallback", entry)
+
+        # Network failures keep the existing retry and companion handling.
+        reset()
+        with patch.object(quotas, "claude_access_token", return_value="token"), patch.object(
+            quotas, "refresh_claude_credentials", return_value=None
+        ), patch.object(quotas, "http_get", side_effect=quotas.FetchFallback("offline", "network", True)):
+            with self.assertRaises(quotas.FetchFallback) as failure:
+                quotas.fetch_claude()
+        self.assertEqual(failure.exception.category, "network")
+
+    def test_engine_command_shows_claude_desktop_usage_when_rate_limited(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            env = self._synthetic_env(Path(directory), with_claude_credentials=True)
+            env["KODEXBAR_QUOTAS_FIXTURE_429"] = "1"
+            for key in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
+                env.pop(key, None)
+            home = Path(env["HOME"])
+            config = home / ".config/codexbar/config.json"
+            config.parent.mkdir(parents=True)
+            config.write_text(json.dumps({"providers": [{"id": "claude", "enabled": True}]}), encoding="utf-8")
+            self._write_claude_account(home, {"organizationUuid": self.DESKTOP_ORG})
+            sample = self._desktop_sample(self.DESKTOP_ORG, 3, 23, 41)
+            self._write_desktop_history(home, "Claude", [sample])
+            result = subprocess.run(
+                [os.sys.executable, str(ENGINE), "usage", "--format", "json", "--json-only", "--provider", "claude"],
+                env=env,
+                text=True,
+                capture_output=True,
+                check=True,
+                timeout=60,
+            )
+        entries = json.loads(result.stdout)
+        self.assertEqual(len(entries), 1)
+        entry = entries[0]
+        self.assertEqual(entry["source"], "claude-desktop")
+        self.assertEqual(entry["profileId"], "default")
+        self.assertEqual(entry["usage"]["primary"]["usedPercent"], 41)
+        self.assertEqual(entry["usage"]["secondary"]["usedPercent"], 23)
+        self.assertEqual(entry["usage"]["updatedAt"], quotas.unix_seconds_to_iso(sample["t"] / 1000))
+        self.assertEqual(entry["fallback"]["reason"]["category"], "rate_limit")
+        self.assertNotIn("synthetic-token", result.stdout)
+        self.assertNotIn("synthetic-token", result.stderr)
 
     def test_transient_claude_failures_keep_exact_retry_metadata(self) -> None:
         cases = (
@@ -649,7 +1015,7 @@ class QuotasEngineTests(unittest.TestCase):
             payload = (FIXTURES / "claude-oauth-usage.json").read_bytes()
             calls = []
 
-            def fake_get(url, headers):
+            def fake_get(url, headers, **_kwargs):
                 calls.append(headers["Authorization"])
                 return (401, b"{}") if len(calls) == 1 else (200, payload)
 
@@ -679,7 +1045,7 @@ class QuotasEngineTests(unittest.TestCase):
                 )
                 return 400, {}, b"{}"
 
-            def fake_get(url, headers):
+            def fake_get(url, headers, **_kwargs):
                 calls.append(headers["Authorization"])
                 return (401, b"{}") if len(calls) == 1 else (200, payload)
 
@@ -1911,7 +2277,7 @@ class QuotasEngineTests(unittest.TestCase):
             self.assertEqual(len(entries), 1)
             self.assertEqual(entries[0]["provider"], "claude")
             self.assertEqual(entries[0]["engine"], "kodexbar")
-            self.assertIn("rate limited", entries[0]["error"]["message"])
+            self.assertIn("rate limiting", entries[0]["error"]["message"])
 
             claude_only = subprocess.run(
                 [os.sys.executable, str(ENGINE), "usage", "--format", "json", "--json-only", "--provider", "claude"],
@@ -1922,7 +2288,7 @@ class QuotasEngineTests(unittest.TestCase):
             )
             claude_entries = json.loads(claude_only.stdout)
             self.assertEqual(claude_entries[0]["provider"], "claude")
-            self.assertIn("rate limited", claude_entries[0]["error"]["message"])
+            self.assertIn("rate limiting", claude_entries[0]["error"]["message"])
 
             grok = subprocess.run(
                 [os.sys.executable, str(ENGINE), "usage", "--format", "json", "--json-only", "--provider", "grok"],
@@ -2969,6 +3335,82 @@ class QuotasEngineTests(unittest.TestCase):
                 fallback.assert_not_called()
             self.assertEqual((home / ".grok" / "auth.json").read_bytes(), before)
 
+    def _claude_rows(self, second_folder: Path) -> list:
+        default = quotas.ProviderProfile(
+            provider="claude", profile_id="default", profile_label="First", enabled=True,
+            credential_source=quotas.CredentialSource(kind="default"),
+            provider_order=0, profile_order=0)
+        second = quotas.ProviderProfile(
+            provider="claude", profile_id="second", profile_label="Second", enabled=True,
+            credential_source=quotas.CredentialSource(kind="claude-config-dir", config_dir=second_folder),
+            provider_order=0, profile_order=1)
+        return [default, second]
+
+    def test_claude_row_sign_in_writes_only_to_that_rows_folder(self) -> None:
+        second_folder = Path("/accounts/claude-second")
+        inherited = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": "/accounts/home",
+            "CLAUDE_CONFIG_DIR": "/accounts/claude-third",
+            "CLAUDE_CODE_OAUTH_TOKEN": "inherited-token",
+            "CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH": "1",
+            "ANTHROPIC_API_KEY": "inherited-key",
+            "ANTHROPIC_AUTH_TOKEN": "inherited-auth",
+        }
+        with patch.dict(os.environ, inherited, clear=True), \
+             patch.object(quotas, "resolve_provider_profiles", return_value=self._claude_rows(second_folder)), \
+             patch.object(quotas, "command_on_path", return_value=True), \
+             patch.object(quotas, "IS_WINDOWS", False), \
+             patch.object(quotas.subprocess, "Popen") as launch:
+            quotas.open_login_terminal("claude", "second")
+            second_call = launch.call_args
+            quotas.open_login_terminal("claude", "default")
+            default_call = launch.call_args
+        # Without --separate, a Konsole that runs as a single process gives the new window the
+        # environment of the one already open, and the session lands in that window's folder.
+        self.assertEqual(second_call.args[0], ["konsole", "--separate", "--hold", "-e", "claude", "auth", "login"])
+        self.assertEqual(second_call.kwargs["env"]["CLAUDE_CONFIG_DIR"], str(second_folder))
+        # The first row reads ~/.claude, so its sign-in must not follow an inherited folder.
+        self.assertNotIn("CLAUDE_CONFIG_DIR", default_call.kwargs["env"])
+        for call in (second_call, default_call):
+            env = call.kwargs["env"]
+            self.assertEqual(env["HOME"], "/accounts/home")
+            for key in ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH",
+                        "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
+                self.assertNotIn(key, env)
+        launch.return_value.wait.assert_not_called()
+
+    def test_login_environment_keeps_other_providers_folders(self) -> None:
+        env = quotas.login_environment("codex", {}, base={"CODEX_HOME": "/accounts/codex", "CLAUDE_CONFIG_DIR": "/x"})
+        self.assertEqual(env, {"CODEX_HOME": "/accounts/codex", "CLAUDE_CONFIG_DIR": "/x"})
+
+    def test_profiles_login_wait_returns_after_the_terminal_closes(self) -> None:
+        import contextlib
+        import io
+
+        with patch.object(quotas, "resolve_provider_profiles", return_value=self._claude_rows(Path("/accounts/c2"))), \
+             patch.object(quotas, "command_on_path", return_value=True), \
+             patch.object(quotas, "IS_WINDOWS", False), \
+             patch.object(quotas.subprocess, "Popen") as launch, \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(
+                quotas.profiles_command(["login", "--provider", "claude", "--id", "second", "--wait"]), 0)
+            launch.return_value.wait.assert_called_once_with()
+            launch.reset_mock()
+            self.assertEqual(quotas.profiles_command(["login", "--provider", "claude", "--id", "second"]), 0)
+            launch.return_value.wait.assert_not_called()
+        self.assertIn("Opened sign-in for claude/second", output.getvalue())
+
+    def test_claude_cli_refresh_for_the_first_row_ignores_an_inherited_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".claude" / ".credentials.json"
+            path.parent.mkdir()
+            with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/accounts/claude-third"}), \
+                 patch.object(quotas, "claude_cli_executable", return_value="/usr/bin/claude"), \
+                 patch.object(quotas.subprocess, "run") as run:
+                self.assertTrue(quotas.claude_cli_refresh(path))
+            self.assertNotIn("CLAUDE_CONFIG_DIR", run.call_args.kwargs["env"])
+
     def test_grok_managed_second_profile_preserves_default_and_does_not_login(self) -> None:
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"XDG_CONFIG_HOME": "", "APPDATA": directory}):
             home = Path(directory)
@@ -3014,6 +3456,27 @@ class QuotasEngineTests(unittest.TestCase):
                 self.assertTrue(token)
             self.assertEqual(primary.read_bytes(), before)
             self.assertEqual(secondary.read_bytes(), before)
+
+    def test_codex_guided_login_never_targets_another_auth_filename(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+
+            def codex_row(name: str) -> quotas.ProviderProfile:
+                return quotas.ProviderProfile(
+                    provider="codex", profile_id="second", profile_label="Second", enabled=True,
+                    credential_source=quotas.CredentialSource(kind="codex-auth", auth_file=home / ".codex" / name),
+                    provider_order=0, profile_order=1)
+
+            with patch.object(quotas, "command_on_path", return_value=True), \
+                 patch.object(quotas.subprocess, "Popen") as launch:
+                with patch.object(quotas, "resolve_provider_profiles", return_value=[codex_row("auth-work.json")]):
+                    with self.assertRaisesRegex(ValueError, "writes auth.json"):
+                        quotas.open_login_terminal("codex", "second", home)
+                    launch.assert_not_called()
+                with patch.object(quotas, "resolve_provider_profiles", return_value=[codex_row("auth.json")]):
+                    argv, env, _ = quotas.login_argv_for_profile("codex", "second", home)
+        self.assertEqual(argv, ["codex", "login"])
+        self.assertEqual(env, {"CODEX_HOME": str(home / ".codex")})
 
     def test_grok_missing_key_is_auth_relogin(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -5196,6 +5659,548 @@ class QuotasEngineTests(unittest.TestCase):
             payload = json.loads(result.stdout.strip().splitlines()[0])
             self.assertEqual(payload["provider"], "claude")
             self.assertEqual(payload["profileId"], "work")
+
+
+@unittest.skipUnless(Path("/proc/self/stat").is_file(), "needs Linux /proc")
+class BrowserGuardTests(unittest.TestCase):
+    """Background quota reads never open a browser, even when agy asks for a sign-in."""
+
+    # Like agy without internet: the silent token refresh fails, so it opens a
+    # browser sign-in and waits for a callback that never comes.
+    FAKE_AGY = textwrap.dedent(
+        """
+        import subprocess, sys, time
+        subprocess.run(["xdg-open", "https://accounts.example.invalid/o/oauth2/auth"], check=False)
+        if sys.argv[1] == "sign-in":
+            time.sleep(60)
+        """
+    )
+    # Like codexbar: agy runs in a process group of its own and codexbar waits for it.
+    FAKE_UPSTREAM = textwrap.dedent(
+        """
+        import json, os, subprocess, sys
+        mode = os.environ["FAKE_AGY_MODE"]
+        agy = subprocess.Popen([sys.executable, "-c", AGY, mode], start_new_session=True)
+        raw = open(f"/proc/{agy.pid}/stat", "rb").read()
+        with open(os.environ["FAKE_AGY_PID_FILE"], "w", encoding="utf-8") as handle:
+            handle.write(f"{agy.pid} {raw[raw.rfind(b')') + 2:].split()[19].decode()}")
+        agy.wait()
+        if mode == "page-then-data":
+            print(json.dumps([{"provider": "antigravity", "source": "cli", "usage": {"identity": {}}}]))
+            raise SystemExit(0)
+        print(json.dumps([{"provider": "antigravity", "error": {"message": "auth timed out"}}]))
+        raise SystemExit(1)
+        """
+    )
+
+    def _env(self, root: Path, mode: str) -> dict[str, str]:
+        home = root / "home"
+        bin_dir = root / "bin"
+        runtime = root / "run"
+        config = home / ".config/codexbar/config.json"
+        config.parent.mkdir(parents=True)
+        config.write_text(
+            json.dumps({"providers": [{"id": "antigravity", "enabled": True}]}),
+            encoding="utf-8",
+        )
+        bin_dir.mkdir()
+        runtime.mkdir(mode=0o700)
+        upstream = bin_dir / "codexbar"
+        upstream.write_text(
+            "#!" + sys.executable + "\n" + f"AGY = {self.FAKE_AGY!r}\n" + self.FAKE_UPSTREAM,
+            encoding="utf-8",
+        )
+        upstream.chmod(0o755)
+        env = os.environ.copy()
+        for key in ("BROWSER", "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"):
+            env.pop(key, None)
+        # PATH holds only the fake codexbar, so a broken guard fails without any real opener.
+        env.update(
+            {
+                "HOME": str(home),
+                "PATH": str(bin_dir),
+                "XDG_RUNTIME_DIR": str(runtime),
+                "FAKE_AGY_MODE": mode,
+                "FAKE_AGY_PID_FILE": str(root / "agy.pid"),
+            }
+        )
+        return env
+
+    def _fake_agy(self, root: Path) -> tuple[int, int]:
+        pid, started = (root / "agy.pid").read_text(encoding="utf-8").split()
+        return int(pid), int(started)
+
+    def _assert_process_gone(self, pid: int, started: int) -> None:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            stat = quotas._process_stat(pid)
+            if stat is None or stat[0] == "Z" or stat[2] != started:
+                return
+            time.sleep(0.05)
+        os.kill(pid, signal.SIGKILL)
+        self.fail(f"process {pid} kept running after the read ended")
+
+    def _engine(self, env: dict[str, str], *arguments: str) -> tuple[subprocess.CompletedProcess[str], float]:
+        started = time.monotonic()
+        result = subprocess.run(
+            [sys.executable, str(ENGINE), "usage", *arguments],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+        return result, time.monotonic() - started
+
+    def test_offline_sign_in_is_blocked_and_reported_as_sign_in(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = self._env(root, "sign-in")
+            result, elapsed = self._engine(env, "--format", "json", "--json-only", "--provider", "antigravity")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            entry = json.loads(result.stdout)[0]
+            self.assertEqual(entry["provider"], "antigravity")
+            self.assertEqual(entry["error"]["category"], "authentication")
+            self.assertIs(entry["error"]["retryable"], False)
+            self.assertEqual(entry["error"]["message"], quotas.browser_sign_in_message("antigravity"))
+            # The fake agy waits 60 seconds. The read ends right after the grace period.
+            self.assertLess(elapsed, quotas.BROWSER_GUARD_GRACE_SECONDS + 7)
+            self._assert_process_gone(*self._fake_agy(root))
+            self.assertEqual(list((root / "run").glob("kodexbar-browser-guard-*")), [])
+
+    def test_a_read_that_opens_a_page_and_still_succeeds_keeps_its_data(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = self._env(root, "page-then-data")
+            result, _elapsed = self._engine(env, "--format", "json", "--json-only", "--provider", "antigravity")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            entry = json.loads(result.stdout)[0]
+            self.assertNotIn("error", entry)
+            self.assertEqual(entry["source"], "cli")
+
+    def test_delegated_usage_read_is_guarded_too(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = self._env(root, "sign-in")
+            result, elapsed = self._engine(env, "--provider", "antigravity", "--status")
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(quotas.browser_sign_in_message("antigravity"), result.stderr)
+            self.assertLess(elapsed, quotas.BROWSER_GUARD_GRACE_SECONDS + 7)
+            self._assert_process_gone(*self._fake_agy(root))
+            self.assertEqual(list((root / "run").glob("kodexbar-browser-guard-*")), [])
+
+    def test_timeout_stops_children_in_their_own_process_group(self) -> None:
+        script = textwrap.dedent(
+            """
+            import subprocess, sys, time
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+            raw = open(f"/proc/{child.pid}/stat", "rb").read()
+            with open(sys.argv[1], "w", encoding="utf-8") as handle:
+                handle.write(f"{child.pid} {raw[raw.rfind(b')') + 2:].split()[19].decode()}")
+            time.sleep(60)
+            """
+        )
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            os.environ, {"XDG_RUNTIME_DIR": directory}
+        ), patch.object(quotas, "PROCESS_TREE_STOP_SECONDS", 0.5):
+            pid_file = Path(directory) / "child.pid"
+            with self.assertRaises(subprocess.TimeoutExpired):
+                quotas.run_background_read([sys.executable, "-c", script, str(pid_file)], timeout=2)
+            pid, started = (int(value) for value in pid_file.read_text(encoding="utf-8").split())
+            self._assert_process_gone(pid, started)
+            self.assertEqual(list(Path(directory).glob("kodexbar-browser-guard-*")), [])
+
+    def test_guard_clears_desktop_hints_and_keeps_the_session_bus(self) -> None:
+        base = {
+            "PATH": "/usr/bin",
+            "DISPLAY": ":0",
+            "WAYLAND_DISPLAY": "wayland-0",
+            "WAYLAND_SOCKET": "3",
+            "XDG_CURRENT_DESKTOP": "KDE",
+            "KDE_FULL_SESSION": "true",
+            "KDE_SESSION_VERSION": "6",
+            "GNOME_DESKTOP_SESSION_ID": "this-is-deprecated",
+            "MATE_DESKTOP_SESSION_ID": "this-is-deprecated",
+            "DESKTOP_SESSION": "plasma",
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+        }
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"XDG_RUNTIME_DIR": directory}):
+            with quotas.browser_guard(base) as (env, marker):
+                for name in quotas.BROWSER_GUARD_CLEARED_VARIABLES:
+                    self.assertNotIn(name, env)
+                self.assertEqual(env["XDG_CURRENT_DESKTOP"], "X-Generic")
+                # agy reads its token through the keyring, which needs the session bus.
+                self.assertEqual(env["DBUS_SESSION_BUS_ADDRESS"], base["DBUS_SESSION_BUS_ADDRESS"])
+                stubs = Path(env["PATH"].split(os.pathsep)[0])
+                self.assertEqual(env["PATH"], f"{stubs}{os.pathsep}/usr/bin")
+                self.assertEqual(Path(env["BROWSER"]).parent, stubs)
+                self.assertEqual(stubs.parent.stat().st_mode & 0o777, 0o700)
+                for name in quotas.BROWSER_OPENER_COMMANDS:
+                    self.assertTrue(os.access(stubs / name, os.X_OK), name)
+                assert marker is not None
+                self.assertFalse(marker.exists())
+                opened = subprocess.run(
+                    [str(stubs / "xdg-open"), "https://accounts.example.invalid/"],
+                    env=env,
+                    check=False,
+                )
+                self.assertEqual(opened.returncode, 0)
+                self.assertTrue(marker.exists())
+                guard_directory = stubs.parent
+            self.assertFalse(guard_directory.exists())
+        self.assertEqual(base["DISPLAY"], ":0")
+
+    def test_guard_without_a_safe_directory_still_neutralizes_openers(self) -> None:
+        with patch.object(quotas, "_browser_guard_parent", return_value=None):
+            with quotas.browser_guard({"PATH": "/usr/bin", "DISPLAY": ":0"}) as (env, marker):
+                self.assertIsNone(marker)
+                self.assertEqual(env["BROWSER"], "true")
+                self.assertEqual(env["PATH"], "/usr/bin")
+                self.assertNotIn("DISPLAY", env)
+        # xdg-open splits BROWSER on spaces and colons, so such a directory is never used.
+        with tempfile.TemporaryDirectory(prefix="kodexbar guard ") as spaced, patch.dict(
+            os.environ, {"XDG_RUNTIME_DIR": spaced}
+        ):
+            self.assertNotEqual(quotas._browser_guard_parent(), spaced)
+        # A noexec mount cannot run the stub, so it is skipped too.
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            os.environ, {"XDG_RUNTIME_DIR": directory}
+        ), patch.object(quotas.os, "statvfs", return_value=os.statvfs_result((0,) * 8 + (8, 0))), patch.object(
+            quotas.os, "ST_NOEXEC", 8, create=True
+        ):
+            self.assertIsNone(quotas._browser_guard_parent())
+        # A guard that cannot be built never fails the read and leaves nothing behind.
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            os.environ, {"XDG_RUNTIME_DIR": directory}
+        ), patch.object(quotas.Path, "symlink_to", side_effect=OSError("no symlinks here")):
+            with quotas.browser_guard({"PATH": "/usr/bin"}) as (env, marker):
+                self.assertIsNone(marker)
+                self.assertEqual(env["BROWSER"], "true")
+            self.assertEqual(list(Path(directory).glob("kodexbar-browser-guard-*")), [])
+
+    def test_real_xdg_open_reaches_only_the_guard(self) -> None:
+        xdg_open = shutil.which("xdg-open")
+        if xdg_open is None:
+            self.skipTest("xdg-open is not installed")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tools = root / "tools"
+            runtime = root / "run"
+            tools.mkdir()
+            runtime.mkdir(mode=0o700)
+            hits = root / "launcher-hits"
+            for name in ("grep", "sed"):
+                real = shutil.which(name)
+                if real is None:
+                    self.skipTest(f"{name} is not installed")
+                (tools / name).symlink_to(real)
+            # Every launcher xdg-open could prefer over BROWSER only records the call.
+            # Nothing on this PATH can start a real browser, even if the guard broke.
+            for name in (
+                "kde-open", "kde-open5", "kde-open6", "kfmclient", "gio", "gvfs-open",
+                "gnome-open", "exo-open", "gtk-launch", "xdg-mime", "mimeopen", "run-mailcap",
+                "x-www-browser", "www-browser", "firefox", "chromium", "google-chrome",
+            ):
+                launcher = tools / name
+                launcher.write_text(
+                    f"#!/bin/sh\necho {name} >> {shlex.quote(str(hits))}\nexit 1\n",
+                    encoding="utf-8",
+                )
+                launcher.chmod(0o755)
+            # The variables of the Plasma session the widget really runs in.
+            base = {
+                "HOME": str(root / "home"),
+                "PATH": str(tools),
+                "XDG_DATA_DIRS": str(root / "share"),
+                "XDG_DATA_HOME": str(root / "data"),
+                "XDG_CONFIG_HOME": str(root / "config"),
+                "XDG_CONFIG_DIRS": str(root / "etc"),
+                "XDG_RUNTIME_DIR": str(runtime),
+                "DISPLAY": ":0",
+                "WAYLAND_DISPLAY": "wayland-0",
+                "XDG_CURRENT_DESKTOP": "KDE",
+                "KDE_FULL_SESSION": "true",
+                "KDE_SESSION_VERSION": "6",
+                "DESKTOP_SESSION": "plasma",
+            }
+            with patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(runtime)}):
+                with quotas.browser_guard(base) as (env, marker):
+                    result = subprocess.run(
+                        [xdg_open, "https://accounts.example.invalid/o/oauth2/auth"],
+                        env=env,
+                        text=True,
+                        capture_output=True,
+                        timeout=20,
+                        check=False,
+                    )
+                    requested = marker is not None and marker.exists()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(requested)
+            self.assertFalse(hits.exists(), hits.read_text(encoding="utf-8") if hits.exists() else "")
+
+    def test_claude_code_refresh_runs_without_any_browser_opener(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            credentials = home / ".claude" / ".credentials.json"
+            credentials.parent.mkdir(parents=True)
+            credentials.write_text("{}", encoding="utf-8")
+            seen: dict[str, object] = {}
+
+            def fake_run(command, **kwargs):
+                seen["env"] = dict(kwargs["env"])
+                seen["stub"] = Path(kwargs["env"]["BROWSER"]).is_file()
+                return subprocess.CompletedProcess(command, 0)
+
+            with patch.dict(
+                os.environ,
+                {"XDG_RUNTIME_DIR": directory, "DISPLAY": ":0", "ANTHROPIC_API_KEY": "synthetic-key"},
+            ), patch.object(quotas, "claude_cli_executable", return_value="/usr/bin/claude"), patch.object(
+                quotas.subprocess, "run", side_effect=fake_run
+            ):
+                self.assertTrue(quotas.claude_cli_refresh(credentials, config_dir=home / ".claude"))
+            env = seen["env"]
+            assert isinstance(env, dict)
+            self.assertIs(seen["stub"], True)
+            self.assertNotIn("DISPLAY", env)
+            self.assertEqual(env["XDG_CURRENT_DESKTOP"], "X-Generic")
+            self.assertNotIn("ANTHROPIC_API_KEY", env)
+            self.assertEqual(env["CLAUDE_CONFIG_DIR"], str(home / ".claude"))
+            self.assertEqual(list(home.glob("kodexbar-browser-guard-*")), [])
+
+    def test_unknown_provider_gets_a_generic_sign_in_message(self) -> None:
+        message = quotas.browser_sign_in_message("opencodego")
+        self.assertTrue(message.startswith("Sign in to this provider again to see quotas."))
+        self.assertNotIn("run:", message)
+
+
+class ClaudeCrossedAccountTests(unittest.TestCase):
+    """A Claude row signed in to another row's account says so instead of repeating its quota."""
+
+    def setUp(self) -> None:
+        cli = patch.object(quotas, "claude_cli_executable", return_value=None)
+        cli.start()
+        self.addCleanup(cli.stop)
+        isolated = tempfile.TemporaryDirectory()
+        self.addCleanup(isolated.cleanup)
+        self.home = Path(isolated.name)
+        home = patch.object(quotas, "home_directory", return_value=self.home)
+        home.start()
+        self.addCleanup(home.stop)
+        read_only = patch.dict(os.environ, {"KODEXBAR_QUOTAS_READ_ONLY": ""})
+        read_only.start()
+        self.addCleanup(read_only.stop)
+        self.second_dir = self.home / ".claude-second"
+        self.third_dir = self.home / ".claude-third"
+        self.profiles = [
+            quotas.ProviderProfile("claude", "default", "C1", quotas.CredentialSource(kind="default"), 0, 0),
+            quotas.ProviderProfile(
+                "claude", "second", "C2",
+                quotas.CredentialSource(kind="claude-config-dir", config_dir=self.second_dir), 0, 1,
+            ),
+            quotas.ProviderProfile(
+                "claude", "third", "C3",
+                quotas.CredentialSource(kind="claude-config-dir", config_dir=self.third_dir), 0, 2,
+            ),
+        ]
+
+    def sign_in(self, folder: Path | None, account: str) -> None:
+        path = self.home / ".claude.json" if folder is None else folder / ".claude.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "numStartups": 3,
+                    "oauthAccount": {
+                        "accountUuid": f"account-{account}",
+                        # Built at runtime so the repository scan for e-mail addresses stays clean.
+                        "emailAddress": "@".join((account, "example.com")),
+                        "organizationUuid": f"organization-{account}",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def sign_in_everyone(self) -> None:
+        self.sign_in(None, "first")
+        self.sign_in(self.second_dir, "second")
+        self.sign_in(self.third_dir, "third")
+
+    def test_row_that_takes_another_rows_account_is_named_and_not_read(self) -> None:
+        self.sign_in_everyone()
+        self.assertEqual(quotas.check_claude_profile_accounts(self.profiles), {})
+
+        saved = quotas.claude_saved_usage_path()
+        saved.parent.mkdir(parents=True, exist_ok=True)
+        saved.write_text(json.dumps({"fetchedAtMs": int(time.time() * 1000), "utilization": {}}), encoding="utf-8")
+        quotas.note_claude_usage_poll()
+        self.sign_in(None, "third")
+
+        crossed = quotas.check_claude_profile_accounts(self.profiles)
+        self.assertEqual(list(crossed), [("claude", "default")])
+        message = crossed[("claude", "default")]
+        self.assertIn("C1 is signed in with C3's Claude account", message)
+        self.assertIn("run: claude auth login", message)
+        self.assertFalse(saved.exists(), "the quota saved under the previous account must be dropped")
+        self.assertFalse(quotas.claude_usage_poll_cooling())
+
+        reads: list[Path | None] = []
+
+        def fake_fetch(home=None, *, config_dir=None):
+            reads.append(config_dir)
+            return quotas.map_claude_usage({"five_hour": {"utilization": 1}})
+
+        with patch.object(quotas, "fetch_claude", side_effect=fake_fetch):
+            entries = quotas.fetch_profiles(self.profiles, None, crossed=crossed)
+
+        self.assertEqual([entry["profileId"] for entry in entries], ["default", "second", "third"])
+        self.assertEqual(entries[0]["profileLabel"], "C1")
+        self.assertEqual(entries[0]["error"]["category"], "account_mismatch")
+        self.assertFalse(entries[0]["error"]["retryable"])
+        self.assertEqual(entries[0]["error"]["message"], message)
+        self.assertNotIn("usage", entries[0])
+        self.assertIn("usage", entries[2])
+        self.assertNotIn(None, reads, "the crossed row must not spend another account's quota check")
+        self.assertEqual(len(reads), 2)
+
+        self.sign_in(None, "first")
+        self.assertEqual(quotas.check_claude_profile_accounts(self.profiles), {})
+
+    def test_owner_row_keeps_its_quota_and_names_survive_a_config_dir_row(self) -> None:
+        self.sign_in_everyone()
+        quotas.check_claude_profile_accounts(self.profiles)
+        self.sign_in(self.third_dir, "first")
+
+        crossed = quotas.check_claude_profile_accounts(self.profiles)
+
+        self.assertEqual(list(crossed), [("claude", "third")])
+        message = crossed[("claude", "third")]
+        self.assertIn("C3 is signed in with C1's Claude account", message)
+        self.assertIn(f"CLAUDE_CONFIG_DIR={self.third_dir} claude auth login", message)
+
+    def test_rows_sharing_an_account_without_history_are_all_told(self) -> None:
+        self.sign_in(None, "first")
+        self.sign_in(self.second_dir, "first")
+        self.sign_in(self.third_dir, "third")
+
+        crossed = quotas.check_claude_profile_accounts(self.profiles)
+
+        self.assertEqual(sorted(crossed), [("claude", "default"), ("claude", "second")])
+        self.assertIn("C1 and C2 are signed in with the same Claude account", crossed[("claude", "default")])
+        self.assertIn("C2 and C1 are signed in with the same Claude account", crossed[("claude", "second")])
+
+    def test_rows_moving_to_a_third_account_blame_no_owner(self) -> None:
+        self.sign_in_everyone()
+        quotas.check_claude_profile_accounts(self.profiles)
+        self.sign_in(None, "elsewhere")
+        self.sign_in(self.second_dir, "elsewhere")
+
+        crossed = quotas.check_claude_profile_accounts(self.profiles)
+
+        self.assertEqual(sorted(crossed), [("claude", "default"), ("claude", "second")])
+        for message in crossed.values():
+            self.assertIn("are signed in with the same Claude account", message)
+            self.assertNotIn("'s Claude account", message)
+
+    def test_deliberate_switch_to_an_unused_account_is_accepted(self) -> None:
+        self.sign_in_everyone()
+        quotas.check_claude_profile_accounts(self.profiles)
+        self.sign_in(None, "brand-new")
+
+        self.assertEqual(quotas.check_claude_profile_accounts(self.profiles), {})
+        self.sign_in(self.third_dir, "brand-new")
+        crossed = quotas.check_claude_profile_accounts(self.profiles)
+        self.assertEqual(list(crossed), [("claude", "third")])
+        self.assertIn("C3 is signed in with C1's Claude account", crossed[("claude", "third")])
+
+    def test_rows_without_a_signed_in_folder_are_left_alone(self) -> None:
+        self.sign_in(None, "first")
+        self.assertEqual(quotas.check_claude_profile_accounts(self.profiles), {})
+        self.assertEqual(quotas.check_claude_profile_accounts([]), {})
+        codex = quotas.ProviderProfile("codex", "default", None, quotas.CredentialSource(kind="default"), 0, 0)
+        self.assertEqual(quotas.check_claude_profile_accounts([codex]), {})
+
+    def test_state_keeps_no_email_or_account_id(self) -> None:
+        self.sign_in_everyone()
+        quotas.check_claude_profile_accounts(self.profiles)
+        stored = quotas.claude_account_state_path().read_text(encoding="utf-8")
+        self.assertNotIn("@", stored)
+        self.assertNotIn("account-", stored)
+        self.assertNotIn("organization-", stored)
+        self.assertEqual(json.loads(stored)["version"], quotas.CLAUDE_ACCOUNT_STATE_VERSION)
+
+    def test_read_only_runs_report_without_writing(self) -> None:
+        self.sign_in(None, "first")
+        self.sign_in(self.second_dir, "first")
+        with patch.dict(os.environ, {"KODEXBAR_QUOTAS_READ_ONLY": "1"}):
+            crossed = quotas.check_claude_profile_accounts(self.profiles)
+        self.assertEqual(len(crossed), 2)
+        self.assertFalse(quotas.claude_account_state_path().exists())
+
+    def test_unreadable_state_is_treated_as_no_history(self) -> None:
+        self.sign_in(None, "first")
+        self.sign_in(self.second_dir, "first")
+        state = quotas.claude_account_state_path()
+        state.parent.mkdir(parents=True, exist_ok=True)
+        state.write_text("{not json", encoding="utf-8")
+        crossed = quotas.check_claude_profile_accounts(self.profiles)
+        self.assertEqual(len(crossed), 2)
+        self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["version"], 1)
+
+    def test_login_hint_quotes_folders_with_spaces(self) -> None:
+        profile = quotas.ProviderProfile(
+            "claude", "spaced", "Work",
+            quotas.CredentialSource(kind="claude-config-dir", config_dir=Path("/tmp/my claude")), 0, 0,
+        )
+        with patch.object(quotas, "IS_WINDOWS", False):
+            self.assertEqual(
+                quotas.claude_profile_login_hint(profile),
+                "CLAUDE_CONFIG_DIR='/tmp/my claude' claude auth login",
+            )
+        with patch.object(quotas, "IS_WINDOWS", True):
+            self.assertIn('$env:CLAUDE_CONFIG_DIR="', quotas.claude_profile_login_hint(profile))
+
+    def test_usage_command_reports_the_crossed_row(self) -> None:
+        self.sign_in_everyone()
+        config = self.home / ".config" / "kodexbar-suite" / "profiles.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "providers": {
+                        "claude": {
+                            "profiles": [
+                                {"id": "default", "label": "C1", "credentialSource": {"kind": "default"}},
+                                {
+                                    "id": "third",
+                                    "label": "C3",
+                                    "credentialSource": {"kind": "claude-config-dir", "configDir": str(self.third_dir)},
+                                },
+                            ]
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        def run_usage() -> list[dict]:
+            output = io.StringIO()
+            with patch.object(quotas, "ensure_auto_config"), patch.object(
+                quotas, "fetch_claude", return_value=quotas.map_claude_usage({"five_hour": {"utilization": 1}})
+            ), contextlib.redirect_stdout(output):
+                self.assertEqual(quotas.main(["usage", "--provider", "claude", "--json"]), 0)
+            return json.loads(output.getvalue())
+
+        self.assertTrue(all("usage" in entry for entry in run_usage()))
+        self.sign_in(None, "third")
+        entries = run_usage()
+        self.assertEqual(entries[0]["profileId"], "default")
+        self.assertEqual(entries[0]["error"]["category"], "account_mismatch")
+        self.assertIn("C1 is signed in with C3's Claude account", entries[0]["error"]["message"])
+        self.assertIn("usage", entries[1])
+
 
 if __name__ == "__main__":
     unittest.main()

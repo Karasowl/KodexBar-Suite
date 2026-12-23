@@ -4,6 +4,20 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### Added
+
+- When the Claude usage endpoint gives no reading for an account, because it is rate limited with nothing saved or because it refuses the account with HTTP 403, the widget shows the weekly usage that Claude Desktop recorded for the same organization in the last hour, and the five-hour usage when Desktop recorded it. The entry is marked as Claude Desktop data with the time of the sample and keeps the original error. Linux only for now.
+
+### Fixed
+
+- When Anthropic rate limits the Claude usage endpoint, the engine waits as long as its `Retry-After` header asks, up to six hours, instead of asking again every five minutes while the account is still limited. The message now says when the next check runs and no longer asks for a Refresh that could not skip the wait.
+- Background quota reads never open a browser. When a provider CLI could not renew its session, for example `agy` while the internet was down, it opened a Google sign-in tab on every refresh. Every browser opener of an upstream read, and of the background Claude Code refresh, now reaches a stub that only records the attempt. The engine stops that read and every process it started within a few seconds and reports a sign-in error, so the widget offers to sign in again. A timed-out upstream read also stops every process it started, so no `agy` keeps waiting in the background.
+- A Claude row whose folder gets signed in to another row's account now says so, for example "C1 is signed in with C3's Claude account", instead of showing the other account's quota. That row is not read until it signs back in, and the quota it saved under the other account is dropped.
+- "Sign in again" in the popup signs that row in to its own folder. Before, it always signed in to the default Claude folder, so pressing it on a second Claude row put that account in the first row and left the second row signed out. Codex and Grok rows get their own folder the same way.
+- A sign-in opened from the popup or from Preferences runs in its own Konsole process. With "Run all Konsole windows in a single process" on and a window already open, the new window kept that window's environment, so one account could be saved in another row's folder.
+- A Codex row whose credential file is not named `auth.json` no longer starts a guided sign-in. `codex login` always writes `auth.json`, so it replaced the account saved there. Grok rows already had this check.
+- A Claude HTTP 403 marked `oauth_not_allowed_for_organization` now says that Anthropic does not allow OAuth sign-in for that organization, instead of a generic denial.
+
 ## 0.12.19, 2026-10-27
 
 ### Added

@@ -1643,7 +1643,43 @@ PlasmoidItem {
                 && src.toLowerCase() === "local") {
             return i18n("local · estimated")
         }
+        if (src.toLowerCase() === "claude-desktop") {
+            return "Claude Desktop"
+        }
         return src
+    }
+
+    // A reading the engine took from another local app instead of the provider
+    // says so above the quotas: where it came from, when that app saved it and
+    // why the direct reading failed.
+    function usageFallbackNotice(entry) {
+        var fallback = entry && !entry.errorMessage ? entry.fallback : null
+        if (!fallback || !fallback.source) {
+            return null
+        }
+        var source = formatUsageSource(entry.provider, fallback.source)
+        var savedAt = entry.updatedAt ? formatUpdatedTime(entry.updatedAt) : ""
+        var reason = String(fallback.reasonMessage || "").trim()
+        if (reason.length > 0 && !/[.!?]$/.test(reason)) {
+            reason += "."
+        }
+        var detail = [reason.length > 0
+            ? i18n("Direct reading unavailable. %1", reason)
+            : i18n("Direct reading unavailable.")]
+        if (fallback.source === "claude-desktop") {
+            // Claude Desktop saves the weekly figure, sometimes the Session
+            // figure, and never a reset time.
+            var session = entry.windowMetadata ? entry.windowMetadata.primary : null
+            detail.push(session && typeof session.usedPercent === "number"
+                ? i18n("Claude Desktop doesn't save reset times.")
+                : i18n("Claude Desktop only saved the weekly figure, without reset times."))
+        }
+        return {
+            title: savedAt.length > 0
+                ? i18n("Usage from %1, saved at %2", source, savedAt)
+                : i18n("Usage from %1", source),
+            detail: detail.join(" ")
+        }
     }
 
     function providerName(raw) {
@@ -1805,14 +1841,29 @@ PlasmoidItem {
         beginUsageRefresh(providerCandidates([id]))
     }
 
-    function launchLoginCommand(argv, provider) {
+    // Providers whose rows can be separate accounts with their own sign-in folder.
+    // The engine knows each row's folder, so it opens that row's sign-in.
+    readonly property var profileLoginProviders: ({ "codex": true, "claude": true, "grok": true })
+
+    function launchLoginCommand(argv, provider, profileId) {
         if (!argv || !(argv instanceof Array) || argv.length === 0) {
             return
         }
-        pendingLoginProvider = ProviderLogic.providerId(provider || "")
-        var command = "konsole --hold -e"
-        for (var i = 0; i < argv.length; i++) {
-            command += " " + shellQuote(argv[i])
+        var id = ProviderLogic.providerId(provider || "")
+        var profile = String(profileId || "")
+        pendingLoginProvider = id
+        var command = ""
+        if (profileLoginProviders[id] === true && profile.length > 0) {
+            // A bare login would write to the default folder, so another row's
+            // account could land in the first row.
+            command = shellQuote(ProviderLogic.commandCandidates(configuredCodexbarCommand)[0])
+                + " profiles login --provider " + shellQuote(id)
+                + " --id " + shellQuote(profile) + " --wait"
+        } else {
+            command = "konsole --hold -e"
+            for (var i = 0; i < argv.length; i++) {
+                command += " " + shellQuote(argv[i])
+            }
         }
         aiControlError = ""
         aiControlExecutable.connectedSources = []
@@ -2130,6 +2181,7 @@ PlasmoidItem {
             dashboardSummary: dashboardSummary(dashboard),
             rows: rows,
             updatedAt: usage.updatedAt || entry.updatedAt || "",
+            fallback: ProviderLogic.usageFallback(entry),
             status: entry.status,
             statusIndicator: status ? (status.indicator || "unknown") : "",
             statusDescription: status ? (status.description || "") : "",
@@ -2595,6 +2647,7 @@ PlasmoidItem {
         readonly property var costRows: root.activeEntry.costSummary
             ? root.signalCostSummaryRows(root.activeEntry.costSummary) : []
         readonly property var detailRows: root.signalProviderDetailRows(root.activeEntry)
+        readonly property var fallbackNotice: root.usageFallbackNotice(root.activeEntry)
         readonly property color stateColor: root.activeStatusColor(root.activeEntry)
 
         QQC2.ScrollView {
@@ -2697,6 +2750,51 @@ PlasmoidItem {
                     color: root.lineColor
                 }
 
+                RowLayout {
+                    id: signalFallbackNotice
+                    // Data copied from another app, such as Claude Desktop, names
+                    // its origin, its age and why the direct reading failed.
+                    visible: root.popupState.hasEntry && signalProviderView.fallbackNotice !== null
+                    Layout.fillWidth: true
+                    Layout.leftMargin: 18
+                    Layout.rightMargin: 18
+                    Layout.topMargin: 12
+                    spacing: 9
+
+                    Kirigami.Icon {
+                        source: root.signalIconSource("info-circle")
+                        color: root.th("#9787ff")
+                        Layout.preferredWidth: 18
+                        Layout.preferredHeight: 18
+                        Layout.alignment: Qt.AlignTop
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 2
+
+                        PlasmaComponents.Label {
+                            text: signalProviderView.fallbackNotice ? signalProviderView.fallbackNotice.title : ""
+                            color: root.textColor
+                            font.family: root.designFont
+                            font.pixelSize: 13
+                            font.weight: Font.Bold
+                            wrapMode: Text.WordWrap
+                            Layout.fillWidth: true
+                        }
+
+                        PlasmaComponents.Label {
+                            text: signalProviderView.fallbackNotice ? signalProviderView.fallbackNotice.detail : ""
+                            color: root.mutedColor
+                            font.weight: Font.DemiBold
+                            font.family: root.designFont
+                            font.pixelSize: 12
+                            wrapMode: Text.WordWrap
+                            Layout.fillWidth: true
+                        }
+                    }
+                }
+
                 ColumnLayout {
                     visible: root.loading && root.popupEntries.length === 0
                     Layout.fillWidth: true
@@ -2786,7 +2884,9 @@ PlasmoidItem {
                     spacing: 5
 
                     PlasmaComponents.Label {
-                        text: i18n("Couldn't load usage")
+                        text: root.popupState.hasEntry && root.activeEntry.errorCategory === "account_mismatch"
+                            ? i18n("Signed in with another account")
+                            : i18n("Couldn't load usage")
                         color: root.errorColor
                         font.family: root.designFont
                         font.pixelSize: 15
@@ -2819,7 +2919,8 @@ PlasmoidItem {
                         Accessible.description: i18n("Open a terminal to sign in again with this provider")
                         onClicked: root.launchLoginCommand(
                             root.loginCommandForProvider(root.activeEntry.provider),
-                            root.activeEntry.provider
+                            root.activeEntry.provider,
+                            root.activeEntry.profileId
                         )
 
                         contentItem: PlasmaComponents.Label {
@@ -4324,7 +4425,9 @@ PlasmoidItem {
                                         spacing: 3
 
                                         PlasmaComponents.Label {
-                                            text: i18n("Couldn't load usage · ERR")
+                                            text: root.popupState.hasEntry && root.activeEntry.errorCategory === "account_mismatch"
+                                                ? i18n("Signed in with another account")
+                                                : i18n("Couldn't load usage · ERR")
                                             color: root.th("#ff8888")
                                             font.family: root.designFont
                                             font.pixelSize: 13
