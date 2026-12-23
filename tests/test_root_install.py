@@ -49,7 +49,8 @@ class RootInstallerTests(unittest.TestCase):
         self.bindir = self.temp / "bin"
         self.bindir.mkdir()
         for name in ISOLATED_TOOLS:
-            located = shutil.which(name)
+            # Agent shells put their own rm first on PATH, and that one needs the full PATH to run.
+            located = shutil.which(name, path=os.defpath if name == "rm" else None)
             self.assertIsNotNone(located, f"test host is missing {name}")
             (self.bindir / name).symlink_to(located)
 
