@@ -8,6 +8,7 @@ All notable changes to this project are documented in this file.
 
 - When Anthropic rate limits the Claude usage endpoint, the engine waits as long as its `Retry-After` header asks, up to six hours, instead of asking again every five minutes while the account is still limited. The message now says when the next check runs and no longer asks for a Refresh that could not skip the wait.
 - Background quota reads never open a browser. When a provider CLI could not renew its session, for example `agy` while the internet was down, it opened a Google sign-in tab on every refresh. Every browser opener of an upstream read, and of the background Claude Code refresh, now reaches a stub that only records the attempt. The engine stops that read and every process it started within a few seconds and reports a sign-in error, so the widget offers to sign in again. A timed-out upstream read also stops every process it started, so no `agy` keeps waiting in the background.
+- A Claude row whose folder gets signed in to another row's account now says so, for example "C1 is signed in with C3's Claude account", instead of showing the other account's quota. That row is not read until it signs back in, and the quota it saved under the other account is dropped.
 - "Sign in again" in the popup signs that row in to its own folder. Before, it always signed in to the default Claude folder, so pressing it on a second Claude row put that account in the first row and left the second row signed out. Codex and Grok rows get their own folder the same way.
 
 ## 0.12.19, 2026-10-27
