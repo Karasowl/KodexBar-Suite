@@ -87,6 +87,8 @@ PlasmoidItem {
     property bool showUsedPercentInPanel: Plasmoid.configuration.showUsedPercentInPanel === undefined ? true : Plasmoid.configuration.showUsedPercentInPanel
     property bool showProviderInPanel: Plasmoid.configuration.showProviderInPanel === undefined ? true : Plasmoid.configuration.showProviderInPanel
     property bool showEmailInWidget: Plasmoid.configuration.showEmailInWidget === undefined ? false : Plasmoid.configuration.showEmailInWidget
+    property bool showElapsedTimeMarkers: Plasmoid.configuration.showElapsedTimeMarkers === undefined ? true : Plasmoid.configuration.showElapsedTimeMarkers
+    property double markerNow: Date.now()
     property bool includeStatus: Plasmoid.configuration.includeStatus === undefined ? false : Plasmoid.configuration.includeStatus
     property bool showCostSummary: Plasmoid.configuration.showCostSummary === undefined ? true : Plasmoid.configuration.showCostSummary
     property int costRefreshSeconds: Math.max(1, Plasmoid.configuration.costRefreshSeconds || 900)
@@ -197,6 +199,7 @@ PlasmoidItem {
             showUsed: values.showUsed === undefined ? showUsedPercentInPanel : values.showUsed,
             showCredits: values.showCredits === undefined ? showCreditsInPanel : values.showCredits,
             maximumCharacters: 24,
+            now: Date.now(),
             noSelectionText: i18n("No selection"),
             noFieldsText: i18n("No compact fields")
         })
@@ -407,6 +410,29 @@ PlasmoidItem {
             return warningColor
         }
         return goodColor
+    }
+
+    // Same thresholds as metricAccent, plus warning when usage is past the
+    // elapsed-time marker of its window.
+    function pacedMetricAccent(row) {
+        if (!row || row.usageKnown === false) {
+            return metricAccent(null, false)
+        }
+        return usageStatusColor(ProviderLogic.pacedUsageStatus(
+            usedPercent(row.percentLeft), row, markerNow))
+    }
+
+    function usageStatusColor(status) {
+        if (status === "error") {
+            return errorColor
+        }
+        if (status === "warning") {
+            return warningColor
+        }
+        if (status === "good") {
+            return goodColor
+        }
+        return quietColor
     }
 
     function activeIsEmpty(entry) {
@@ -2036,6 +2062,8 @@ PlasmoidItem {
                 title: antigravityWindow.title || i18n("Upstream quota"),
                 percentLeft: antigravityKnown ? antigravityLeft : null,
                 resetsAt: antigravityReset,
+                startsAt: antigravityWindow.window.startsAt,
+                windowMinutes: antigravityWindow.window.windowMinutes,
                 detail: windowDetail(antigravityWindow.window, antigravityKnown),
                 usageKnown: antigravityKnown,
                 precisePercent: true,
@@ -2065,6 +2093,8 @@ PlasmoidItem {
                     title: extra.title || i18n("Extra"),
                     percentLeft: extraUsageKnown ? extraLeft : null,
                     resetsAt: resetAt(extra.window),
+                    startsAt: extra.window.startsAt,
+                    windowMinutes: extra.window.windowMinutes,
                     detail: windowDetail(extra.window, extraUsageKnown),
                     usageKnown: extraUsageKnown,
                     compactKey: ProviderLogic.compactQuotaKey(extra.title || "extra"),
@@ -2412,14 +2442,38 @@ PlasmoidItem {
         }
     }
 
+    component ElapsedTimeMarker: Rectangle {
+        required property var quotaWindow
+        readonly property real fraction: ProviderLogic.elapsedFraction(quotaWindow, root.markerNow)
+        visible: root.showElapsedTimeMarkers && fraction >= 0
+        width: 4
+        height: parent.height + 8
+        radius: 2
+        x: Math.max(0, Math.min(parent.width - width, parent.width * fraction - width / 2))
+        anchors.verticalCenter: parent.verticalCenter
+        color: root.textColor
+        border.width: 1
+        border.color: root.surfaceColor
+        z: 2
+        Accessible.role: Accessible.Indicator
+        Accessible.name: i18n("%1% of quota window elapsed", Math.round(fraction * 100))
+
+        HoverHandler { id: markerHover }
+        QQC2.ToolTip.visible: markerHover.hovered
+        QQC2.ToolTip.text: i18n("%1% of quota window elapsed", Math.round(fraction * 100))
+    }
+
     component SignalQuotaRow: Item {
         id: signalQuotaRow
 
         required property var rowData
         readonly property real used: root.usedPercent(rowData.percentLeft) || 0
+        // Amber also when usage is past the elapsed-time marker of its window.
+        readonly property bool aheadOfPace: rowData.usageKnown !== false
+            && ProviderLogic.aheadOfPace(used, rowData, root.markerNow)
         readonly property color accent: used >= 80
             ? root.errorColor
-            : used >= 65 ? root.warningColor : root.th("#9475ed")
+            : used >= 65 || aheadOfPace ? root.warningColor : root.th("#9475ed")
         readonly property bool hasSegments: !!(rowData.segments && rowData.segments.length)
         readonly property var legendItems: rowData.segmentLegendItems || []
         readonly property string absoluteReset: root.formatResetDateTime(rowData.resetsAt)
@@ -2490,7 +2544,6 @@ PlasmoidItem {
                 Layout.preferredHeight: 6
                 radius: 3
                 color: root.th("#343943")
-                clip: true
 
                 Rectangle {
                     visible: !signalQuotaRow.hasSegments
@@ -2517,6 +2570,10 @@ PlasmoidItem {
                             color: root.th(root.segmentColor(modelData.title, index, modelData.productId))
                         }
                     }
+                }
+
+                ElapsedTimeMarker {
+                    quotaWindow: signalQuotaRow.rowData
                 }
             }
 
@@ -3353,13 +3410,7 @@ PlasmoidItem {
                                 ? root.errorColor
                                 : modelData.cached
                                     ? root.quietColor
-                                : root.metricAccent(
-                                    modelData.worstUsedPercent === null
-                                        || modelData.worstUsedPercent === undefined
-                                        ? null
-                                        : 100 - modelData.worstUsedPercent,
-                                    modelData.worstUsedPercent !== null
-                                        && modelData.worstUsedPercent !== undefined)
+                                : root.usageStatusColor(modelData.status)
                         }
 
                         ThemedMark {
@@ -4457,13 +4508,16 @@ PlasmoidItem {
                                         Layout.preferredHeight: 6
                                         radius: 3
                                         color: root.th("#20232d")
-                                        clip: true
 
                                         Rectangle {
                                             width: parent.width * parent.used / 100
                                             height: parent.height
                                             radius: 3
-                                            color: root.metricAccent(modelData.percentLeft, modelData.usageKnown)
+                                            color: root.pacedMetricAccent(modelData)
+                                        }
+
+                                        ElapsedTimeMarker {
+                                            quotaWindow: modelData
                                         }
                                     }
 
@@ -4479,7 +4533,6 @@ PlasmoidItem {
                                         Layout.preferredHeight: 6
                                         radius: 3
                                         color: root.th("#20232d")
-                                        clip: true
 
                                         Row {
                                             anchors.fill: parent
@@ -4511,6 +4564,10 @@ PlasmoidItem {
                                                 }
                                             }
                                         }
+
+                                        ElapsedTimeMarker {
+                                            quotaWindow: modelData
+                                        }
                                     }
 
                                     // Percentage stays below its thin activity line so the
@@ -4522,7 +4579,7 @@ PlasmoidItem {
                                             modelData.usageKnown,
                                             !!(modelData.segments && modelData.segments.length),
                                             modelData.precisePercent === true)
-                                        color: root.metricAccent(modelData.percentLeft, modelData.usageKnown)
+                                        color: root.pacedMetricAccent(modelData)
                                         font.family: root.designFont
                                         font.pixelSize: 12
                                         font.weight: Font.DemiBold
@@ -5541,6 +5598,14 @@ PlasmoidItem {
                 root.skillsOperation = ""
             }
         }
+    }
+
+    Timer {
+        interval: 30000
+        repeat: true
+        running: root.expanded
+        triggeredOnStart: true
+        onTriggered: root.markerNow = Date.now()
     }
 
     Timer {
