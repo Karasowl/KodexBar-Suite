@@ -4,6 +4,8 @@ All notable fork-specific changes are documented here.
 
 ## Unreleased
 
+## 0.12.20, 2026-12-23
+
 ### Added
 
 - When a Claude account's usage comes from Claude Desktop, the popup says so above the quotas. The notice gives the time Claude Desktop saved the figures and the reason the direct reading failed. It also says when only the weekly figure is available, and that Claude Desktop saves no reset times. The account header names Claude Desktop as the source.
