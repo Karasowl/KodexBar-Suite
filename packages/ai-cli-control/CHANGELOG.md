@@ -7,6 +7,7 @@ All notable changes to this project are documented in this file.
 ### Fixed
 
 - `kodexbar-quotas --help` shows the engine's own help and works without the CodexBar CLI. Before, it failed when `codexbar` was missing or could not start.
+- The website, the install guides, and the package descriptions no longer say that OpenCode Go quotas work on their own. They need the CodexBar CLI, and the guides now say how to get it on each system.
 
 ## 0.12.20, 2026-12-23
 
