@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### Fixed
+
+- `kodexbar-quotas --help` shows the engine's own help and works without the CodexBar CLI. Before, it failed when `codexbar` was missing or could not start.
+
 ## 0.12.20, 2026-12-23
 
 ### Added

@@ -1276,6 +1276,62 @@ class QuotasEngineTests(unittest.TestCase):
         entry = json.loads(result.stdout)[0]
         self.assertEqual(entry["error"]["message"], "upstream codexbar is not installed")
 
+    def test_help_names_the_providers_that_need_no_other_program(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "bin").mkdir()
+            env = {"HOME": str(root / "home"), "PATH": str(root / "bin")}
+
+            def run(*arguments: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [sys.executable, str(ENGINE), *arguments],
+                    env=env, text=True, capture_output=True, check=False,
+                )
+
+            for arguments in (["--help"], ["-h"], ["usage", "--help"], ["cost", "-h"]):
+                with self.subTest(arguments=arguments):
+                    result = run(*arguments)
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (0, quotas.HELP_TEXT, ""))
+            listed = re.search(
+                r"need no other program: (.+?)\. Every other provider, such as (.+?), needs the CodexBar CLI",
+                " ".join(quotas.HELP_TEXT.split()),
+            )
+            self.assertIsNotNone(listed)
+            alone, companion = (set(re.findall(r"[a-z]{3,}", group)) - {"and"} for group in listed.groups())
+            self.assertEqual(alone | companion, quotas.SUPPORTED_PROVIDERS)
+            # The help must agree with what a real read does without the companion.
+            for provider in sorted(quotas.SUPPORTED_PROVIDERS):
+                with self.subTest(provider=provider):
+                    entries = json.loads(run("usage", "--json-only", "--provider", provider).stdout)
+                    messages = [entry["error"]["message"] for entry in entries if entry.get("error")]
+                    self.assertEqual("upstream codexbar is not installed" in messages, provider in companion)
+            unknown = run("--unknown-option")
+            self.assertEqual(unknown.returncode, 127)
+            self.assertIn("upstream codexbar is not installed", unknown.stderr)
+
+    def test_help_does_not_depend_on_the_installed_upstream(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            upstream = root / "bin" / "codexbar"
+            upstream.parent.mkdir()
+            # Like a build that needs a newer glibc: it is there, but it cannot start.
+            upstream.write_text('#!/bin/sh\necho "called: $*"\nexit 1\n', encoding="utf-8")
+            upstream.chmod(0o755)
+
+            def run(*arguments: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [sys.executable, str(ENGINE), *arguments],
+                    env={"HOME": str(root / "home"), "PATH": str(upstream.parent)},
+                    text=True, capture_output=True, check=False,
+                )
+
+            for option in ("--help", "-h"):
+                with self.subTest(option=option):
+                    result = run(option)
+                    self.assertEqual((result.returncode, result.stdout), (0, quotas.HELP_TEXT))
+            # The help of a command still comes from upstream, which knows all its options.
+            self.assertEqual(run("usage", "--help").stdout, "called: usage --help\n")
+
     def test_broken_upstream_reports_failed_without_exposing_output(self) -> None:
         cases = {
             "exit-nonzero": "raise SystemExit(7)",
