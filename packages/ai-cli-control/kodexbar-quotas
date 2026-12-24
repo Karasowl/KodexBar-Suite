@@ -7471,12 +7471,39 @@ def parse_usage(arguments: list[str]) -> tuple[str, str | None, bool] | None:
     return provider or "enabled", source, pretty
 
 
+HELP_TEXT = """\
+usage: kodexbar-quotas usage [--provider ID] [--pretty]
+       kodexbar-quotas profiles list [--json]
+       kodexbar-quotas profiles add --provider ID [--label NAME] [--login]
+       kodexbar-quotas profiles login --provider ID --id PROFILE
+       kodexbar-quotas profiles remove --provider ID --id PROFILE
+                                       [--delete-files]
+       kodexbar-quotas profiles validate
+       kodexbar-quotas --version
+
+Print the quotas of your AI coding accounts as JSON.
+
+commands:
+  usage      read every enabled provider, or only the one in --provider
+  profiles   manage extra codex, claude, and grok accounts
+
+These providers need no other program: claude, codex, cursor, devin, grok,
+hermes, and muse. Every other provider, such as antigravity and opencodego,
+needs the CodexBar CLI (codexbar), and so does the cost history. Any command or
+option that is not listed here is passed on to it. Get it for Linux or macOS at
+https://github.com/steipete/CodexBar
+"""
+
+
 def delegate_whole_call(arguments: list[str], executable: str | None = None) -> int:
     if quota_read_only():
         print("kodexbar-quotas: read-only validation requires a native usage command", file=sys.stderr)
         return 2
     resolved = executable if executable is not None else upstream_path()
     if resolved is None:
+        if "--help" in arguments or "-h" in arguments:
+            print(HELP_TEXT, end="")
+            return 0
         print("kodexbar-quotas: upstream codexbar is not installed", file=sys.stderr)
         return 127
     if arguments[:1] != ["usage"]:
@@ -7990,6 +8017,9 @@ def main(arguments: list[str]) -> int:
         return refresh_cost_cache_nonblocking()
     if arguments in (["--version"], ["-V"]):
         print(f"kodexbar-quotas {VERSION}")
+        return 0
+    if arguments in (["--help"], ["-h"]):
+        print(HELP_TEXT, end="")
         return 0
     if not arguments:
         return delegate_whole_call(arguments)

@@ -38,10 +38,10 @@ The suite has dedicated quota paths for the providers below:
 | OpenAI Codex | Native quota reading, credits, and multi-account profiles |
 | Cursor | Native monthly billing usage with Models, Other, Total, Auto, and API views |
 | Grok | Native usage and billing data from the local account session |
-| OpenCode Go | Native quota detection and provider identity |
+| OpenCode Go | Optional companion path through the upstream CodexBar CLI on Linux, estimated from the usage recorded on this computer |
 | Hermes | Native Nous Portal remaining credits from the local Hermes login |
 | Devin | Native daily and weekly remaining percents from the local Devin login |
-| Antigravity | Optional companion path through the upstream CodexBar CLI |
+| Antigravity | Optional companion path through the upstream CodexBar CLI on Linux |
 
 The widget can also display other providers returned by CodexBar when they are enabled. The suite does not invent quota values when a provider does not return real data.
 
@@ -105,7 +105,7 @@ What the package installs under `/usr`:
 How quotas work after install:
 
 - **Claude, Codex, Grok, Cursor, Hermes, and Devin** quotas are fetched natively by `kodexbar-quotas` (Python stdlib). Claude needs Claude Code OAuth credentials. Codex reads `~/.codex/auth.json`. Grok reads `~/.grok/auth.json`. Hermes reads the Nous Portal access token in `~/.hermes/auth.json` and does not spend the rotating refresh token. Devin reads `~/.local/share/devin/credentials.toml` and shows the daily and weekly remaining percents Cognition reports. Expired or missing credentials show a re-login message (no automatic OAuth refresh).
-- **Antigravity** still needs the companion CLI [`codexbar` by steipete](https://github.com/steipete/CodexBar). The same CLI is an optional fallback for Codex and Grok when the native path hits a retryable network or infrastructure failure. On Arch/CachyOS install it as `codexbar-cli-bin` (not the unrelated AUR package also named `codexbar`).
+- **OpenCode Go and Antigravity** still need the companion CLI [`codexbar` by steipete](https://github.com/steipete/CodexBar). The same CLI is an optional fallback for Codex and Grok when the native path hits a retryable network or infrastructure failure. On Arch/CachyOS install it as `codexbar-cli-bin` (not the unrelated AUR package also named `codexbar`).
 - An existing CodexBar config is never overwritten. The widget does **not** invent placeholder quota numbers.
 
 ### DEB (Debian and Ubuntu)
@@ -155,7 +155,7 @@ Both RPMs are architecture-independent. Fedora and RHEL 10 compatible builds use
 
 ### GitHub Releases
 
-GitHub Releases provides the matching source archive, DEB, RPM files, Plasma widget, and `SHA256SUMS` file. Verify downloaded assets with `sha256sum -c SHA256SUMS` from the same directory. The Windows setup exe and portable zip are published with every release and also built on every push as CI artifacts.
+GitHub Releases provides the matching source archive, the DEB and RPM files, and their `SHA256SUMS` file. The DEB and RPM already include the Plasma widget. Verify a downloaded package with `sha256sum --ignore-missing -c SHA256SUMS` from the same directory. The Windows setup exe and portable zip are published with every release and also built on every push as CI artifacts.
 
 ### Windows 10 and 11
 
@@ -185,7 +185,7 @@ cd KodexBar-Suite
 ./install.sh
 ```
 
-For Antigravity quotas (and optional Codex/Grok fallback) on a non-Arch install, also install the official CodexBar CLI and keep `codexbar` on your `PATH`. See [CodexBar CLI docs](https://github.com/steipete/CodexBar/blob/main/docs/cli.md).
+OpenCode Go and Antigravity quotas (and the optional Codex/Grok fallback) need the official CodexBar CLI. The installer downloads it to `~/.local/bin` when `codexbar` is not on your `PATH`. With a DEB or RPM, install that CLI yourself and keep `codexbar` on your `PATH`. On Debian 12, Ubuntu 22.04, and RHEL 9 compatible systems, use its static `linux-musl` build, because the standard one needs glibc 2.38. See [CodexBar CLI docs](https://github.com/steipete/CodexBar/blob/main/docs/cli.md).
 
 ### Migrating from a manual `~/.local` install to the package
 

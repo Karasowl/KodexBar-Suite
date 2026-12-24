@@ -123,7 +123,9 @@ class WindowsPathTests(unittest.TestCase):
     def test_managed_grok_profile_keeps_platform_paths_and_isolates_login(self) -> None:
         for windows in (False, True):
             with self.subTest(windows=windows), tempfile.TemporaryDirectory() as directory:
-                home = Path(directory)
+                # The engine resolves saved paths, and Windows can hand out the temporary
+                # folder as a short 8.3 path. Resolve it here so both sides match.
+                home = Path(directory).resolve()
                 roaming = home / "Roaming with spaces"
                 with mock.patch.object(engine, "IS_WINDOWS", windows), \
                      mock.patch.dict(os.environ, {"APPDATA": str(roaming), "GROK_HOME": ""}), \

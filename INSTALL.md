@@ -10,11 +10,11 @@ KodexBar Suite shows AI CLI quota summaries on the desktop, including native Her
 
 ## 1. Arch, CachyOS, Manjaro, and derivatives (recommended)
 
-This is the main path. The AUR package installs the Plasma widget, the `ai` tools, and native quota reading for Claude, Codex, Cursor, Grok, OpenCode Go, Hermes, and Devin. Antigravity still uses the optional companion CLI.
+This is the main path. The AUR package installs the Plasma widget, the `ai` tools, and native quota reading for Claude, Codex, Cursor, Grok, Hermes, and Devin. OpenCode Go and Antigravity still use the optional companion CLI.
 
 Package name: `kodexbar-suite`
 
-Dependency it pulls in: `codexbar-cli-bin`
+Optional companion CLI, not installed by default: `codexbar-cli-bin`
 
 ### Option A: Graphical install with Shelly (CachyOS)
 
@@ -35,7 +35,7 @@ You may see these dialogs in order. Names can vary slightly by helper version, b
 
 This is the standard AUR safety step. It shows the package recipe so anyone can review what will be built and installed.
 
-- It can appear **twice**: once for `kodexbar-suite` and once for its dependency `codexbar-cli-bin`.
+- It can appear **twice**: once for `kodexbar-suite` and once for the optional `codexbar-cli-bin`, if you choose it.
 - What to do: read it if you want, then click **Confirm**.
 
 **b. "Select Optional Dependencies"**
@@ -47,6 +47,7 @@ What to do:
 - On **KDE Plasma**, you usually do not need to check anything if items already show as **already installed**.
 - On **GNOME** or **COSMIC**, mark `python-gobject` and `libayatana-appindicator` if you want the system tray indicator.
 - Mark `konsole` only if you want the widget to open the `ai` selector in a terminal.
+- Mark `codexbar-cli-bin` if you use OpenCode Go or Antigravity. Their quotas come from that program.
 - Then click **Confirm**.
 
 **c. Password for sudo**
@@ -71,6 +72,8 @@ yay -S kodexbar-suite
 
 `paru` and `yay` are helpers that let pacman install packages from the AUR. They are not separate repositories.
 
+If you use OpenCode Go or Antigravity, install the companion CLI the same way, for example with `paru -S codexbar-cli-bin`.
+
 The terminal flow asks the same things as Shelly:
 
 1. Show or review the PKGBUILD (press Enter to accept the default).
@@ -91,7 +94,8 @@ Press **Enter** to accept default answers at each prompt unless you know you nee
 
 2. **Quotas appear automatically**
    - Open the widget popup.
-   - If you already have provider CLIs installed and signed in (for example Claude, Codex, Cursor, Grok, Hermes, Devin, or Antigravity), their quotas show up without editing config files.
+   - If you already have provider CLIs installed and signed in (for example Claude, Codex, Cursor, Grok, Hermes, or Devin), their quotas show up without editing config files.
+   - OpenCode Go and Antigravity also need the companion CLI. The OpenCode Go figures are an estimate, because that program only adds up the usage recorded on this computer.
    - Hermes appears after `hermes` is on `PATH` or `~/.hermes/auth.json` has a Nous Portal login (`hermes setup --portal`). The widget shows remaining credits. The monthly percent appears only when Portal reports both remaining and the monthly cap.
    - Devin appears after `devin` is on `PATH` or `~/.local/share/devin/credentials.toml` has a `windsurf_api_key` (`devin auth login`). The widget shows the daily and weekly remaining percents Devin reports. It does not invent quota sizes.
    - The suite does not invent placeholder numbers. Only real data from detected CLIs appears.
@@ -196,7 +200,7 @@ If `kpackagetool6` is missing, the installer still succeeds. It installs the eng
 
 If `~/.local/bin` is not on `PATH`, the portable installer prints the exact warning. Add that directory so `ai`, `kodexbar-quotas`, `kodexbar-panel`, and `kodexbar-tray` can be found.
 
-Antigravity quota numbers still need the official CodexBar CLI and `codexbar` on your `PATH`. Claude, Codex, Cursor, Grok, OpenCode Go, Hermes, and Devin are native and do not require that companion. See the [CodexBar CLI documentation](https://github.com/steipete/CodexBar/blob/main/docs/cli.md).
+OpenCode Go and Antigravity quota numbers still need the official CodexBar CLI and `codexbar` on your `PATH`. The portable installer downloads it when it is missing. The DEB and RPM do not include it. On Debian 12, Ubuntu 22.04, and RHEL 9 compatible systems, use the static `linux-musl` archive from the [CodexBar releases](https://github.com/steipete/CodexBar/releases). The standard one, which the portable installer downloads, needs glibc 2.38 and does not start there. Claude, Codex, Cursor, Grok, Hermes, and Devin are native and do not require that companion. See the [CodexBar CLI documentation](https://github.com/steipete/CodexBar/blob/main/docs/cli.md).
 
 On Plasma, add the widget the same way as in [After installation](#after-installation). On GNOME or COSMIC run `kodexbar-tray --autostart-install`. On Hyprland paste the snippet from `kodexbar-panel --waybar-snippet`.
 
@@ -210,7 +214,7 @@ Windows runs the suite as a tray application plus the console tools. The KDE Pla
 2. Run the installer. It installs per user under `%LOCALAPPDATA%\Programs\KodexBar-Suite` and never asks for administrator rights. Two optional tasks appear on the way: start KodexBar Tray with Windows, and add the tools to your user PATH.
 3. `KodexBar Tray` shows up in the notification area. Left-click the icon or use its menu to open the quota panel; the same menu refreshes on demand, opens AI CLI Control, and toggles autostart.
 
-Python is not required: the published build is standalone. Provider CLIs (Claude Code, Codex, Grok, Cursor, Hermes, Devin, ...) are detected exactly as on Linux, from `~\.claude`, `~\.codex`, `~\.grok`, `~\.hermes`, `%APPDATA%\devin\credentials.toml`, and the Cursor database under `%APPDATA%\Cursor`. Profiles and account sidecars live in `%APPDATA%\kodexbar-suite`.
+Python is not required: the published build is standalone. Provider CLIs (Claude Code, Codex, Grok, Cursor, Hermes, Devin, ...) are detected exactly as on Linux, from `~\.claude`, `~\.codex`, `~\.grok`, `~\.hermes`, `%APPDATA%\devin\credentials.toml`, and the Cursor database under `%APPDATA%\Cursor`. Profiles and account sidecars live in `%APPDATA%\kodexbar-suite`. OpenCode Go and Antigravity quotas are not available on Windows, because the CodexBar CLI they need has no official Windows build.
 
 Prefer not to install? Extract the zip anywhere and run `KodexBarTray.exe`; the tray finds its sibling tools in the same folder. To build both artifacts yourself, see [the Windows packaging guide](packaging/windows/README.md).
 
@@ -221,10 +225,10 @@ How you remove the suite depends on how you installed it.
 ### Installed with pacman / AUR (`kodexbar-suite`)
 
 ```bash
-sudo pacman -R kodexbar-suite codexbar-cli-bin
+sudo pacman -R kodexbar-suite
 ```
 
-Remove `codexbar-cli-bin` only if nothing else needs it.
+If you also installed the optional `codexbar-cli-bin` and nothing else needs it, remove it with `sudo pacman -R codexbar-cli-bin`.
 
 ### Installed with APT / DEB (`kodexbar-suite`)
 
@@ -240,7 +244,7 @@ sudo dnf remove kodexbar-suite
 
 ### Installed on Windows
 
-Use "Apps & features" (search for KodexBar Suite) or run `Uninstall.exe` inside `%LOCALAPPDATA%\Programs\KodexBar-Suite`. The optional PATH entry and the autostart registry value are removed with the app.
+Use "Apps & features" (search for KodexBar Suite) or run `unins000.exe` inside `%LOCALAPPDATA%\Programs\KodexBar-Suite`. The optional PATH entry and the autostart registry value are removed with the app.
 
 ### Installed with `./install.sh`
 

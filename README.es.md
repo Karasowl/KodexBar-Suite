@@ -37,10 +37,10 @@ La suite tiene rutas dedicadas de cuotas para estos proveedores:
 | OpenAI Codex | Lectura nativa de cuotas, créditos y perfiles de varias cuentas |
 | Cursor | Uso nativo del ciclo mensual con vistas de Models, Other, Total, Auto y API |
 | Grok | Datos nativos de uso y facturación desde la sesión local |
-| OpenCode Go | Detección nativa de cuota e identidad del proveedor |
+| OpenCode Go | Ruta opcional mediante la CLI CodexBar upstream en Linux, estimada con el uso registrado en este equipo |
 | Hermes | Créditos restantes nativos de Nous Portal desde el login local de Hermes |
 | Devin | Porcentajes restantes diarios y semanales nativos desde el login local de Devin |
-| Antigravity | Ruta opcional mediante la CLI CodexBar upstream |
+| Antigravity | Ruta opcional mediante la CLI CodexBar upstream en Linux |
 
 El widget también puede mostrar otros proveedores devueltos por CodexBar cuando están habilitados. La suite no inventa valores de cuota cuando un proveedor no devuelve datos reales.
 
@@ -104,7 +104,7 @@ Qué instala el paquete bajo `/usr`:
 Cómo funcionan las cuotas después de instalar:
 
 - **Claude, Codex, Grok, Cursor, Hermes y Devin** obtienen sus cuotas de forma nativa con `kodexbar-quotas` (Python stdlib). Claude necesita credenciales OAuth de Claude Code. Codex lee `~/.codex/auth.json`. Grok lee `~/.grok/auth.json`. Hermes lee el access token de Nous Portal en `~/.hermes/auth.json` y no gasta el refresh token rotativo. Devin lee `~/.local/share/devin/credentials.toml` y muestra los porcentajes restantes diarios y semanales que reporta Cognition. Si las credenciales faltan o caducaron, se muestra un mensaje de re-login (sin refresco automático de OAuth).
-- **Antigravity** sigue necesitando la CLI compañera [`codexbar` de steipete](https://github.com/steipete/CodexBar). Esa misma CLI es un respaldo opcional para Codex y Grok cuando la ruta nativa falla por red o infraestructura reintentable. En Arch/CachyOS instálala como `codexbar-cli-bin` (no es el paquete AUR homónimo de otro proyecto).
+- **OpenCode Go y Antigravity** siguen necesitando la CLI compañera [`codexbar` de steipete](https://github.com/steipete/CodexBar). Esa misma CLI es un respaldo opcional para Codex y Grok cuando la ruta nativa falla por red o infraestructura reintentable. En Arch/CachyOS instálala como `codexbar-cli-bin` (no es el paquete AUR homónimo de otro proyecto).
 - Una configuración de CodexBar que ya exista no se sobrescribe. El widget **no** inventa números de cuota.
 
 ### DEB (Debian y Ubuntu)
@@ -154,7 +154,7 @@ Ambos RPM son independientes de la arquitectura. Las compilaciones para Fedora y
 
 ### GitHub Releases
 
-GitHub Releases proporciona el archivo fuente, DEB, archivos RPM, widget de Plasma y archivo `SHA256SUMS` correspondientes. Verifica los assets descargados con `sha256sum -c SHA256SUMS` desde el mismo directorio. El instalador y el zip portátil para Windows se publican con cada release y también se compilan en cada push como artefactos de CI.
+GitHub Releases proporciona el archivo fuente, los archivos DEB y RPM y su archivo `SHA256SUMS`. El DEB y el RPM ya incluyen el widget de Plasma. Verifica un paquete descargado con `sha256sum --ignore-missing -c SHA256SUMS` desde el mismo directorio. El instalador y el zip portátil para Windows se publican con cada release y también se compilan en cada push como artefactos de CI.
 
 ### Windows 10 y 11
 
@@ -184,7 +184,7 @@ cd KodexBar-Suite
 ./install.sh
 ```
 
-En una instalación manual (no Arch), para las cuotas de Antigravity (y el respaldo opcional de Codex/Grok) también hay que instalar la CLI oficial de CodexBar y tener `codexbar` en el `PATH`. Consulta la [documentación de la CLI de CodexBar](https://github.com/steipete/CodexBar/blob/main/docs/cli.md).
+Las cuotas de OpenCode Go y Antigravity (y el respaldo opcional de Codex/Grok) necesitan la CLI oficial de CodexBar. El instalador la descarga en `~/.local/bin` cuando `codexbar` no está en el `PATH`. Con un DEB o un RPM, instala esa CLI por tu cuenta y ten `codexbar` en el `PATH`. En Debian 12, Ubuntu 22.04 y sistemas compatibles con RHEL 9, usa su versión estática `linux-musl`, porque la normal necesita glibc 2.38. Consulta la [documentación de la CLI de CodexBar](https://github.com/steipete/CodexBar/blob/main/docs/cli.md).
 
 ### Migrar desde una instalación manual en `~/.local` al paquete
 

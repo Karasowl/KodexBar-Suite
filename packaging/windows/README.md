@@ -70,8 +70,9 @@ because their fake upstream scripts rely on POSIX PATH semantics.
 
 Pushing a `v*` tag also runs `.github/workflows/release-windows.yml`. That job
 builds the same bundle and attaches the zip, the setup exe, and
-`SHA256SUMS-windows` to the GitHub Release for that tag. Linux DEB, RPM, and
-plasmoid assets stay on the existing manual release path.
+`SHA256SUMS-windows` to the GitHub Release for that tag. The same tag runs
+`.github/workflows/release-linux.yml`, which attaches the DEB, the RPM files,
+and their `SHA256SUMS`.
 
 ## Windows scope notes
 
