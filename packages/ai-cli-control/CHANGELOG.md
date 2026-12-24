@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+## 0.12.20, 2026-12-23
+
 ### Added
 
 - When the Claude usage endpoint gives no reading for an account, because it is rate limited with nothing saved or because it refuses the account with HTTP 403, the widget shows the weekly usage that Claude Desktop recorded for the same organization in the last hour, and the five-hour usage when Desktop recorded it. The entry is marked as Claude Desktop data with the time of the sample and keeps the original error. Linux only for now.
